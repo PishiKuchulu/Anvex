@@ -452,10 +452,52 @@ class HarnessBridge(
 
         @JavascriptInterface
         fun revertChange(path: String): String = runCatching {
-            val s = session ?: return bridgeError("No active session")
-            val done = kotlinx.coroutines.runBlocking { s.revertChange(path) }
-            if (!done) return bridgeError("Nothing to revert for $path")
-            ok { put("reverted", path) }
+            val safe = PathSanitizer.sanitizeOrNull(path) ?: return bridgeError("Unsafe path")
+            if (com.anvex.core.engine.SensitivePaths.isSensitive(safe)) {
+                return bridgeError("Protected path")
+            }
+            val kind = kotlinx.coroutines.runBlocking {
+                val latest = graph.mutations.observeForProject(projectId).first()
+                    .filter { it.path == safe }
+                    .maxByOrNull { it.timestamp }
+                    ?: return@runBlocking null
+                val fs = graph.projects.fileSystemForAsync(projectId)
+                when {
+                    latest.before != null -> {
+                        val beforeContent = latest.before!!
+                        val current = fs.readFile(safe)
+                        fs.writeFile(safe, beforeContent)
+                        graph.recordUserEdit(projectId, safe, current, beforeContent)
+                        "MODIFIED"
+                    }
+                    latest.operation == com.anvex.core.model.MutationOp.CREATE -> {
+                        val current = fs.readFile(safe)
+                        val deleted = fs.delete(safe, recursive = false)
+                        if (deleted) {
+                            graph.mutations.recordAll(
+                                projectId,
+                                listOf(
+                                    com.anvex.core.model.FileMutation(
+                                        path = safe,
+                                        operation = com.anvex.core.model.MutationOp.DELETE,
+                                        before = current,
+                                        after = null,
+                                        source = com.anvex.core.model.MutationSource.USER_EDIT,
+                                    ),
+                                ),
+                            )
+                            "DELETED"
+                        } else {
+                            null
+                        }
+                    }
+                    else -> null
+                }
+            } ?: return bridgeError("Nothing to revert for $safe")
+            piFilesRevision++
+            _piUi.value = _piUi.value.copy(filesRevision = piFilesRevision)
+            emitEvent("file_event") { put("path", safe); put("kind", kind) }
+            ok { put("reverted", safe) }
         }.getOrElse { err(it) }
 
         // ------------------------------------------------------- git (GitLite)
