@@ -269,17 +269,6 @@ fun ChatScreen(nav: NavController, projectId: String) {
         // are how the DirectChat surface ended up with no dialog at all.
         ApprovalDialog(ask = ask) { approved -> vm.answerPiApproval(approved) }
     }
-    // Native-engine approvals (wiring spec d): ChatViewModel parks the
-    // approval prompt in pendingApproval and the session suspends until
-    // the user answers; dismissing denies — fail-closed, same as Pi.
-    // The prompt carries the concrete action detail (command / path +
-    // size) in its monospace detail slot — never a blind approval.
-    val pendingApproval by vm.pendingApproval.collectAsStateWithLifecycle()
-    pendingApproval?.let { prompt ->
-        ApprovalDialog(summary = prompt.summary, detail = prompt.detail) { approved ->
-            vm.answerApproval(approved)
-        }
-    }
 
     var input by remember { mutableStateOf(NewProjectHandoff.takePendingPrompt()) }
     val attachments = remember { mutableStateListOf<Uri>() }
@@ -1546,7 +1535,7 @@ private fun ArtifactActionLine(
  */
 @Composable
 private fun StreamingBubble(
-    session: StateFlow<com.anvex.core.android.session.ChatSession.UiState>,
+    session: StateFlow<com.anvex.core.android.session.AgentUiState>,
     listState: LazyListState,
     versionsFor: (String) -> List<FileVersion> = { emptyList() },
     onShowVersion: (String, Int) -> Unit = { _, _ -> },

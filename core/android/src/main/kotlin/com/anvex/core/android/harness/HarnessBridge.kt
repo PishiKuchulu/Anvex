@@ -16,12 +16,22 @@ import com.anvex.core.ai.mcp.McpServerConfig
 import com.anvex.core.ai.mcp.mergeMcpConfigsForSave
 import com.anvex.core.android.AppGraph
 import com.anvex.core.android.KeystoreCrypto
+import com.anvex.core.ai.AiError
 import com.anvex.core.android.fs.ProjectFileObserver
 import com.anvex.core.android.runtime.AndroidTerminalSession
-import com.anvex.core.android.session.ChatSession
+import com.anvex.core.android.runtime.pi.PiEngine
+import com.anvex.core.android.runtime.pi.PiProviderMapping
+import com.anvex.core.android.runtime.pi.PiTranscriptReducer
+import com.anvex.core.android.session.AgentActionUi
+import com.anvex.core.android.session.AgentArtifactUi
+import com.anvex.core.android.session.AgentUiState
 import com.anvex.core.engine.PathSanitizer
 import com.anvex.core.engine.diagnostics.LightDiagnostics
 import com.anvex.core.engine.vcs.GitLite
+import com.anvex.core.model.ActionRecord
+import com.anvex.core.model.ArtifactSummary
+import com.anvex.core.model.ChatMessage
+import com.anvex.core.model.MessageRole
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -55,7 +65,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  *
  * The web harness (served from app assets by HarnessWebServer) runs inside the
  * system WebView and drives the *real* Android runtime through this bridge:
- *  - durable agent turns (ChatSession → ActionDispatcher → real file/shell tools)
+ *  - durable agent turns (Pi coding agent → approval gateway → real file/shell tools)
  *  - interactive terminal (AndroidTerminalSession)
  *  - local git (GitLite)
  *  - file tree + watcher (ProjectFileObserver) + light diagnostics
@@ -81,7 +91,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  * goes through the dispatcher's user-edit journaling rather than the
  * agent-mutation protected-path block, which means workflow files under
  * `.github/workflows/` CAN be edited here — exactly as in the native
- * editor. Agent-driven writes (ChatSession/ActionDispatcher) keep the
+ * editor. Agent-driven writes (Pi engine / PiToolMapping) keep the
  * hard protected-path block; the two postures differ on purpose.
  */
 class HarnessBridge(
@@ -95,15 +105,9 @@ class HarnessBridge(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private var webView: android.webkit.WebView? = null
-    private var session: ChatSession? = null
-    // H-04: the session itself as a flow, so the watcher follows the
-    // CURRENT session instead of the one captured at watcher start.
-    private val sessionFlow = MutableStateFlow<ChatSession?>(null)
-    // Fingerprint of the session inputs (id, model, URL, key hash —
-    // never the key). A provider-table change that leaves these alone
-    // (renaming an inactive provider, editing a name) must NOT rebuild
-    // the session mid-stream.
-    private var lastSessionKey: String? = null
+    private val _piUi = MutableStateFlow(AgentUiState())
+    private var piJob: Job? = null
+    private var piFilesRevision = 0
     private var terminal: AndroidTerminalSession? = null
     private var terminalJob: Job? = null
     private var observer: ProjectFileObserver? = null
@@ -128,65 +132,14 @@ class HarnessBridge(
             graph.providers.observeAll().collect { providerPresent = it.isNotEmpty() }
         }
         scope.launch {
-            // Build (and re-build) the ChatSession only when the effective
-            // session inputs change — not on every provider-table edit.
             graph.providers.observeAll().collectLatest { list ->
                 val config = list.firstOrNull { it.isDefault } ?: list.firstOrNull()
                 if (config == null) {
-                    session?.close(); session = null; sessionFlow.value = null
-                    lastSessionKey = null; sessionReady = false
+                    sessionReady = false
                     return@collectLatest
                 }
                 val runtime = runCatching { graph.providers.runtimeConfig(config.id) }.getOrNull()
-                if (runtime == null) {
-                    // Key undecryptable (or config gone): the old session
-                    // would run with a stale key — close it, fail closed.
-                    session?.close(); session = null; sessionFlow.value = null
-                    lastSessionKey = null; sessionReady = false
-                    return@collectLatest
-                }
-                val sessionKey = listOf(
-                    config.id, config.model, config.baseUrl,
-                    java.security.MessageDigest.getInstance("SHA-256")
-                        .digest(runtime.apiKey.toByteArray(Charsets.UTF_8))
-                        .joinToString("") { "%02x".format(it) },
-                ).joinToString("|")
-                if (session != null && sessionKey == lastSessionKey) {
-                    // Irrelevant edit (inactive provider renamed, name
-                    // changed): keep the live session, do not cancel a
-                    // stream in flight.
-                    return@collectLatest
-                }
-                val client = graph.fallbackAiClient()
-                    ?: runCatching { com.anvex.core.ai.ProviderClientFactory.create(runtime) }.getOrNull()
-                if (client == null) {
-                    session?.close(); session = null; sessionFlow.value = null
-                    lastSessionKey = null; sessionReady = false
-                    return@collectLatest
-                }
-                session?.close()
-                val fs = graph.projects.fileSystemForAsync(projectId)
-                val thinking = graph.settings.settings.first().thinkingLevel
-                session = ChatSession(
-                    projectId = projectId,
-                    fs = fs,
-                    chatRepo = graph.chat,
-                    mutationRepo = graph.mutations,
-                    artifactManager = graph.artifactManager,
-                    provider = config,
-                    client = client,
-                    thinkingLevel = thinking,
-                    onProjectFilesChanged = { graph.projects.refreshType(projectId) },
-                    extras = graph.sessionExtras(),
-                ).also { s ->
-                    // Audit P-01: bounded history window instead of a
-                    // full-history read + decode on every turn.
-                    s.historyProvider = { graph.chat.historyWindow(projectId) }
-                    s.thinkingLevel = thinking
-                }
-                sessionFlow.value = session
-                lastSessionKey = sessionKey
-                sessionReady = true
+                sessionReady = runtime != null && PiProviderMapping.forRuntime(runtime) != null
             }
         }
         scope.launch {
@@ -218,8 +171,7 @@ class HarnessBridge(
         terminalJob?.cancel(); terminalJob = null
         terminal?.close(); terminal = null
         observer?.close(); observer = null
-        session?.close(); session = null; sessionFlow.value = null
-        lastSessionKey = null
+        piJob?.cancel(); piJob = null
         sessionReady = false
         // Release the WebView reference so a stopped bridge can no longer push
         // JS events and does not keep the view (and its Activity context) alive.
@@ -229,7 +181,6 @@ class HarnessBridge(
 
     private var sessionWatcher: Job? = null
 
-    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     private fun startSessionWatcher() {
         if (sessionWatcher != null) return
         sessionWatcher = scope.launch {
@@ -239,69 +190,51 @@ class HarnessBridge(
             var lastRevision = 0
             var lastText = ""
             var deltaCount = 0
-            // H-04: the old watcher captured ONE session and collected its
-            // StateFlow forever (StateFlows never complete), so after a
-            // provider change the UI kept receiving the CLOSED session's
-            // events. Follow the session itself: when the session object
-            // changes, drop the old stream and follow the new one, with
-            // the edge detectors reset so the new session's initial state
-            // cannot emit a spurious turn_end.
-            sessionFlow.flatMapLatest { s ->
-                if (s == null) emptyFlow()
-                else flow {
+            _piUi.collect { state ->
+                if (state.streaming && !lastStreaming) emitEvent("turn_start") { put("streaming", true) }
+                if (state.streamText.length != lastTextLen) {
+                    // L-02: send only the new suffix (O(n) instead of O(n²) over the
+                    // JS bridge); resend the full text when it was rewritten or every
+                    // 40 events so the UI can never drift.
+                    val text = state.streamText
+                    deltaCount++
+                    val appendOnly = lastText.isNotEmpty() && text.startsWith(lastText) && deltaCount % 40 != 0
+                    val offset = if (appendOnly) lastText.length else 0
+                    val payload = if (appendOnly) text.substring(offset) else text
+                    lastTextLen = text.length
+                    lastText = text
+                    emitEvent("delta") { put("text", payload); put("offset", offset) }
+                }
+                state.currentArtifact?.let { artifact ->
+                    val payload = json.encodeToString(ArtifactUiDto.from(artifact))
+                    if (lastArtifactJson != payload) {
+                        lastArtifactJson = payload
+                        emitRaw("artifact", payload)
+                    }
+                }
+                if (state.filesRevision != lastRevision) {
+                    lastRevision = state.filesRevision
+                    emitEvent("files_changed") { put("revision", state.filesRevision) }
+                }
+                if (!state.streaming && lastStreaming) {
                     lastStreaming = false
+                    lastArtifactJson = null
                     lastTextLen = 0
                     lastText = ""
-                    deltaCount = 0
-                    lastArtifactJson = null
-                    lastRevision = 0
-                    emitAll(s.state)
+                    val errorObj: JsonObject? = state.error?.let { e ->
+                        buildJsonObject {
+                            put("title", e.userTitle)
+                            put("message", e.message)
+                        }
+                    }
+                    emitEvent("turn_end") {
+                        put("success", state.error == null && state.engineError == null)
+                        state.engineError?.let { put("engineError", it) }
+                        errorObj?.let { put("error", it) }
+                    }
                 }
-            }.collect { state ->
-                    if (state.streaming && !lastStreaming) emitEvent("turn_start") { put("streaming", true) }
-                    if (state.streamText.length != lastTextLen) {
-                        // L-02: send only the new suffix (O(n) instead of O(n²) over the
-                        // JS bridge); resend the full text when it was rewritten or every
-                        // 40 events so the UI can never drift.
-                        val text = state.streamText
-                        deltaCount++
-                        val appendOnly = lastText.isNotEmpty() && text.startsWith(lastText) && deltaCount % 40 != 0
-                        val offset = if (appendOnly) lastText.length else 0
-                        val payload = if (appendOnly) text.substring(offset) else text
-                        lastTextLen = text.length
-                        lastText = text
-                        emitEvent("delta") { put("text", payload); put("offset", offset) }
-                    }
-                    state.currentArtifact?.let { artifact ->
-                        val payload = json.encodeToString(ArtifactUiDto.from(artifact))
-                        if (lastArtifactJson != payload) {
-                            lastArtifactJson = payload
-                            emitRaw("artifact", payload)
-                        }
-                    }
-                    if (state.filesRevision != lastRevision) {
-                        lastRevision = state.filesRevision
-                        emitEvent("files_changed") { put("revision", state.filesRevision) }
-                    }
-                    if (!state.streaming && lastStreaming) {
-                        lastStreaming = false
-                        lastArtifactJson = null
-                        lastTextLen = 0
-                        lastText = ""
-                        val errorObj: JsonObject? = state.error?.let { e ->
-                            buildJsonObject {
-                                put("title", e.userTitle)
-                                put("message", e.message)
-                            }
-                        }
-                        emitEvent("turn_end") {
-                            put("success", state.error == null && state.engineError == null)
-                            state.engineError?.let { put("engineError", it) }
-                            errorObj?.let { put("error", it) }
-                        }
-                    }
-                    lastStreaming = state.streaming
-                }
+                lastStreaming = state.streaming
+            }
         }
     }
 
@@ -322,7 +255,7 @@ class HarnessBridge(
         )
 
         companion object {
-            fun from(artifact: ChatSession.ArtifactUi): ArtifactUiDto = ArtifactUiDto(
+            fun from(artifact: AgentArtifactUi): ArtifactUiDto = ArtifactUiDto(
                 id = artifact.id,
                 title = artifact.title,
                 actions = artifact.actions.map { a ->
@@ -375,7 +308,7 @@ class HarnessBridge(
                 put("files", buildJsonArray {
                     fs.walk().forEach { path ->
                         if (!com.anvex.core.engine.SensitivePaths.isSensitive(path) ||
-                            com.anvex.core.engine.SensitivePaths.isReadableExtractedAttachment(path)
+                            com.anvex.core.engine.SensitivePaths.isReadableAttachment(path)
                         ) {
                             add(JsonPrimitive(path))
                         }
@@ -394,7 +327,7 @@ class HarnessBridge(
             // are this surface's legitimate input). 404-style wording so
             // existence is not confirmed.
             if (com.anvex.core.engine.SensitivePaths.isSensitive(safe) &&
-                !com.anvex.core.engine.SensitivePaths.isReadableExtractedAttachment(safe)
+                !com.anvex.core.engine.SensitivePaths.isReadableAttachment(safe)
             ) {
                 return bridgeError("File not found: $safe")
             }
@@ -447,7 +380,7 @@ class HarnessBridge(
             val safe = PathSanitizer.sanitizeOrNull(path) ?: return bridgeError("Unsafe path")
             // Review A2: same read gate as readFile.
             if (com.anvex.core.engine.SensitivePaths.isSensitive(safe) &&
-                !com.anvex.core.engine.SensitivePaths.isReadableExtractedAttachment(safe)
+                !com.anvex.core.engine.SensitivePaths.isReadableAttachment(safe)
             ) {
                 return bridgeError("File not found: $safe")
             }
@@ -500,21 +433,20 @@ class HarnessBridge(
         @JavascriptInterface
         fun sendPrompt(text: String): String = runCatching {
             if (text.isBlank()) return bridgeError("Prompt is empty")
-            val s = session
-            if (s == null || !sessionReady) {
+            if (!sessionReady) {
                 return bridgeError(
                     if (!providerPresent) "No AI provider configured — add one in Settings first."
-                    else "The provider could not be initialized (missing key or invalid configuration).",
+                    else "The provider could not be initialized (missing key or unsupported configuration).",
                 )
             }
-            if (s.state.value.streaming) return bridgeError("A turn is already streaming")
-            s.send(text)
+            if (_piUi.value.streaming || piJob?.isActive == true) return bridgeError("A turn is already streaming")
+            piJob = scope.launch { runPiTurn(text.trim()) }
             ok { put("started", true) }
         }.getOrElse { err(it) }
 
         @JavascriptInterface
         fun cancelStream(): String {
-            session?.cancel()
+            piJob?.cancel()
             return ok { put("cancelled", true) }
         }
 
@@ -1195,6 +1127,194 @@ class HarnessBridge(
             path.length < 300 &&
             !path.contains("..") &&
             path.removePrefix("source/").split('/').none { it.isBlank() }
+
+    private suspend fun runPiTurn(text: String) {
+        val provider = runCatching { graph.providers.getDefault() }.getOrNull()
+            ?: runCatching { graph.providers.observeAll().first().firstOrNull() }.getOrNull()
+        if (provider == null) {
+            _piUi.value = AgentUiState(error = AiError(AiError.Kind.UNKNOWN, "No provider configured."))
+            return
+        }
+        val runtime = runCatching { graph.providers.runtimeConfig(provider.id) }.getOrNull()
+        val thinking = runCatching { graph.settings.settings.first().thinkingLevel }
+            .getOrDefault(com.anvex.core.model.ThinkingLevel.NORMAL)
+        val mapped = runtime?.let { PiProviderMapping.forRuntime(it, thinking) }
+        if (runtime == null || mapped == null) {
+            _piUi.value = AgentUiState(error = AiError(AiError.Kind.UNKNOWN, "Provider unsupported by Pi engine."))
+            return
+        }
+        val localRoot = graph.projects.chatRootOrNull(projectId)
+        val staged: File?
+        val root: File
+        if (localRoot != null) {
+            root = localRoot
+            staged = null
+        } else {
+            val stage = graph.projects.stageLocalCopy(projectId)
+            val stageDir = stage.dir
+            if (stageDir == null) {
+                _piUi.value = AgentUiState(
+                    error = AiError(AiError.Kind.UNKNOWN, stage.error ?: "Project could not be staged locally for Pi."),
+                )
+                return
+            }
+            root = stageDir
+            staged = stageDir
+        }
+        runCatching {
+            graph.chat.upsert(
+                ChatMessage(
+                    id = java.util.UUID.randomUUID().toString(),
+                    projectId = projectId,
+                    role = MessageRole.USER,
+                    content = text,
+                ),
+            )
+        }
+        val appendSystemPrompt = buildString {
+            append("Reply in the language of the user's latest message (Persian in, Persian out). Keep code, identifiers, and file names in English.")
+            val appSettings = runCatching { graph.settings.settings.first() }.getOrNull()
+            if (appSettings?.memoryEnabled == true) {
+                val memBlock = runCatching { graph.memory.promptBlock() }.getOrDefault("")
+                if (memBlock.isNotBlank()) append("\n\n<user_memory>\n").append(memBlock).append("\n</user_memory>")
+            }
+            val customInstr = appSettings?.customInstructions.orEmpty()
+            if (customInstr.isNotBlank()) append("\n\n<user_instructions>\n").append(customInstr.trim().take(4_000)).append("\n</user_instructions>")
+        }
+        _piUi.value = AgentUiState(streaming = true, statusLine = "Pi is starting…", filesRevision = piFilesRevision)
+        try {
+            val outcome = graph.piChatBridge.runTurn(
+                chatKey = projectId,
+                projectRoot = root,
+                prompt = text,
+                providerName = mapped.providerName,
+                modelId = mapped.modelId,
+                thinkingLevel = thinking,
+                apiKey = runtime.apiKey,
+                modelsJson = mapped.modelsJson,
+                appendSystemPrompt = appendSystemPrompt,
+                approvalPrompt = PiEngine.ApprovalPrompt { false },
+                onSnapshot = { snap ->
+                    _piUi.value = AgentUiState(
+                        streaming = true,
+                        streamText = snap.streamText,
+                        streamReasoning = snap.streamReasoning,
+                        artifacts = piToolsToArtifacts(snap.toolActions),
+                        statusLine = snap.statusLine,
+                        filesRevision = piFilesRevision,
+                    )
+                },
+            )
+            if (staged != null) {
+                runCatching { graph.projects.syncBackStagedCopy(projectId, staged) }
+            }
+            val toolSummary = piToolsToSummary(outcome.toolActions)
+            val reasoningText = outcome.reasoning.takeIf { it.isNotBlank() }?.take(20_000)
+            if (outcome.success) {
+                if (outcome.finalText.isNotBlank() || toolSummary != null) {
+                    graph.chat.upsert(
+                        ChatMessage(
+                            id = java.util.UUID.randomUUID().toString(),
+                            projectId = projectId,
+                            role = MessageRole.ASSISTANT,
+                            content = outcome.finalText,
+                            model = mapped.modelId,
+                            providerId = provider.id,
+                            usage = outcome.usage,
+                            artifact = toolSummary,
+                            thinkingLevel = thinking.name,
+                            reasoning = reasoningText,
+                        ),
+                    )
+                }
+                piFilesRevision++
+                _piUi.value = AgentUiState(filesRevision = piFilesRevision, completedArtifact = toolSummary)
+            } else {
+                val errText = outcome.error ?: "Pi run failed."
+                if (outcome.finalText.isNotBlank() || toolSummary != null) {
+                    graph.chat.upsert(
+                        ChatMessage(
+                            id = java.util.UUID.randomUUID().toString(),
+                            projectId = projectId,
+                            role = MessageRole.ASSISTANT,
+                            content = outcome.finalText + "\n\n[Pi stopped early: $errText]",
+                            model = mapped.modelId,
+                            providerId = provider.id,
+                            usage = outcome.usage,
+                            artifact = toolSummary,
+                            thinkingLevel = thinking.name,
+                            reasoning = reasoningText,
+                        ),
+                    )
+                }
+                piFilesRevision++
+                _piUi.value = AgentUiState(
+                    error = AiError(AiError.Kind.UNKNOWN, errText),
+                    engineError = outcome.error,
+                    filesRevision = piFilesRevision,
+                    completedArtifact = toolSummary,
+                )
+            }
+            runCatching { graph.projects.refreshType(projectId) }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            if (staged != null) {
+                runCatching {
+                    kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                        graph.projects.syncBackStagedCopy(projectId, staged)
+                    }
+                }
+            }
+            throw e
+        } catch (e: Exception) {
+            if (staged != null) {
+                runCatching { graph.projects.syncBackStagedCopy(projectId, staged) }
+            }
+            _piUi.value = AgentUiState(
+                error = AiError(AiError.Kind.UNKNOWN, "Pi run failed: ${e.message ?: e.javaClass.simpleName}"),
+                filesRevision = piFilesRevision,
+            )
+        } finally {
+            if (_piUi.value.streaming) {
+                _piUi.value = _piUi.value.copy(streaming = false, streamText = "", streamReasoning = "", statusLine = null)
+            }
+        }
+    }
+
+    private fun piToolsToArtifacts(tools: List<PiTranscriptReducer.ToolCallUi>): List<AgentArtifactUi> =
+        if (tools.isEmpty()) emptyList()
+        else listOf(
+            AgentArtifactUi(
+                id = "pi-tools",
+                title = "Agent actions",
+                actions = tools.map { t ->
+                    val isFileTool = t.toolName in setOf("read", "write", "edit", "ls")
+                    AgentActionUi(
+                        actionId = t.id,
+                        type = t.toolName,
+                        filePath = t.target?.takeIf { isFileTool },
+                        command = t.target?.takeIf { !isFileTool },
+                        status = t.status,
+                    )
+                },
+            ),
+        )
+
+    private fun piToolsToSummary(tools: List<PiTranscriptReducer.ToolCallUi>): ArtifactSummary? =
+        if (tools.isEmpty()) null
+        else ArtifactSummary(
+            id = "pi-tools",
+            title = "Agent actions",
+            actions = tools.map { t ->
+                val isFileTool = t.toolName in setOf("read", "write", "edit", "ls")
+                ActionRecord(
+                    actionId = t.id,
+                    type = t.toolName,
+                    filePath = t.target?.takeIf { isFileTool },
+                    command = t.target?.takeIf { !isFileTool },
+                    status = t.status.name,
+                )
+            },
+        )
 
     private fun emitEvent(type: String, build: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit) {
         val payload = buildJsonObject(build)

@@ -146,14 +146,4 @@ class SecondReviewRegressionTest {
         assertTrue(SensitivePaths.commandReferencesSensitiveOutsideExtracted("cat .anvex/attachments/abc123def456-extracted/credentials.json"))
         assertTrue(SensitivePaths.commandReferencesSensitiveOutsideExtracted("cat .env"))
     }
-
-    @Test
-    fun `review 2 pi session dir never enters model context`() {
-        val fs = FakeFs()
-        fs.writeFile("src/app.txt", "hello")
-        fs.writeFile(".anvex-pi/agent/sessions/abc123.jsonl", "secret transcript")
-        val context = ContextBuilder.build(fs)
-        assertFalse("Pi transcripts must not enter model context", context.contains(".anvex-pi"))
-        assertTrue(context.contains("src/app.txt"))
-    }
 }

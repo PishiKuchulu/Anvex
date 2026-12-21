@@ -12,7 +12,6 @@ import com.anvex.core.android.repo.SettingsRepository
 import com.anvex.core.android.server.StaticPreviewServer
 import com.anvex.core.ai.FallbackProviderClient
 import com.anvex.core.android.runtime.AndroidRuntimeGateway
-import com.anvex.core.android.runtime.ProviderAgentPlanner
 import com.anvex.core.android.artifacts.ArtifactManager
 import com.anvex.core.android.reliability.ReliabilityRepository
 import kotlinx.coroutines.CoroutineScope
@@ -97,34 +96,10 @@ class AppGraph private constructor(private val app: Application) {
     /** Real Android runtime gateway used by durable agent tasks; SAF workspaces fail closed. */
     val androidRuntime: AndroidRuntimeGateway = AndroidRuntimeGateway(projects, app, java.io.File(app.filesDir, "terminal-home"))
     val artifactManager: ArtifactManager = ArtifactManager(app)
-    /** v4.2: long-term memory and read-only agent tools shared by every chat session. */
+    /** v4.2: long-term memory shared by every chat session. */
     val memory: com.anvex.core.android.repo.MemoryRepository = com.anvex.core.android.repo.MemoryRepository(app)
-    val agentTools: com.anvex.core.android.tools.AgentToolExecutor = com.anvex.core.android.tools.AgentToolExecutor()
 
-    /** Wires settings + memory + tools into a [com.anvex.core.android.session.SessionExtras]. */
-    fun sessionExtras(): com.anvex.core.android.session.SessionExtras =
-        com.anvex.core.android.session.SessionExtras(
-            memoryEnabled = { settings.settings.first().memoryEnabled },
-            memoryBlock = { memory.promptBlock() },
-            applyMemory = { memory.apply(it) },
-            customInstructions = { settings.settings.first().customInstructions },
-            webTools = { settings.settings.first().webToolsEnabled },
-            tools = agentTools,
-            diagnostics = { category, level, message, details -> reliability.record(category, level, message, details) },
-        )
-    /** Provider-backed planner connects the durable Agent task path to the configured AI layer. */
-    val agentTaskBridge: com.anvex.core.android.reliability.AgentTaskBridge =
-        com.anvex.core.android.reliability.AgentTaskBridge(
-            taskEngine = taskEngine,
-            fsProvider = { projectId -> projects.fileSystemForAsync(projectId) },
-            planner = ProviderAgentPlanner { fallbackAiClient() },
-            commandApprovalService = commandApproval,
-            mutationRepository = mutations,
-            runtime = androidRuntime,
-            artifactManager = artifactManager,
-        )
-
-    /** v4.9: Pi coding agent as experimental Engine #2 (see runtime/pi). */
+    /** v4.9: Pi coding agent engine (see runtime/pi). */
     val piEngine: com.anvex.core.android.runtime.pi.PiEngine =
         com.anvex.core.android.runtime.pi.PiEngine(
             app, commandApproval,
@@ -255,11 +230,7 @@ class AppGraph private constructor(private val app: Application) {
      * durable task id.
      */
     suspend fun enqueueAgentTask(goal: String, projectId: String, context: String = ""): Long =
-        if (settings.settings.first().agentEngine == com.anvex.core.android.repo.AgentEngine.PI) {
-            piTaskBridge.enqueue(prompt = goal, projectId = projectId, context = context)
-        } else {
-            agentTaskBridge.enqueue(goal = goal, context = context, projectId = projectId)
-        }
+        piTaskBridge.enqueue(prompt = goal, projectId = projectId, context = context)
 
     suspend fun recordUserEdit(projectId: String, path: String, before: String?, after: String) {
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {

@@ -5,20 +5,24 @@ import android.provider.OpenableColumns
 import android.util.Base64
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.anvex.core.ai.AiError
 import com.anvex.core.ai.ProviderCapabilities
-import com.anvex.core.ai.ProviderClientFactory
 import com.anvex.core.android.AppGraph
 import com.anvex.core.android.fs.RealProjectFileSystem
-import com.anvex.core.android.session.ChatSession
+import com.anvex.core.android.runtime.pi.PiEngine
+import com.anvex.core.android.runtime.pi.PiProviderMapping
+import com.anvex.core.android.session.AgentUiState
 import com.anvex.core.engine.PathSanitizer
 import com.anvex.core.model.AttachmentKind
 import com.anvex.core.model.AttachmentMeta
 import com.anvex.core.model.ChatMessage
+import com.anvex.core.model.MessageRole
 import com.anvex.core.model.ProviderConfig
 import com.anvex.core.model.ThinkingLevel
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.combine
@@ -37,11 +41,10 @@ import java.io.File
 import java.util.UUID
 
 /**
- * v4.4.6: project-less direct chat. Conversations are message threads stored
- * under synthetic ids ("direct/<uuid>") — no folder, no project. The
- * [ChatSession] runs in direct-chat mode (conversational prompt, no file
- * tools) against an app-private sandbox directory per conversation, so
- * attachments have somewhere real to live.
+ * v4.4.6: project-less direct chat, powered exclusively by the Pi engine with
+ * `noTools = true`. Conversations are message threads stored under synthetic
+ * ids ("direct/<uuid>") against an app-private sandbox directory per
+ * conversation so attachments have somewhere real to live.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class DirectChatViewModel : ViewModel() {
@@ -111,11 +114,10 @@ class DirectChatViewModel : ViewModel() {
     private val _messages = MutableStateFlow<List<ChatMessage>>(emptyList())
     val messages: StateFlow<List<ChatMessage>> = _messages.asStateFlow()
 
-    private val _session = MutableStateFlow<ChatSession?>(null)
+    private val _piUi = MutableStateFlow(AgentUiState())
+    private var piJob: Job? = null
 
-    val sessionState: StateFlow<ChatSession.UiState> = _session
-        .flatMapLatest { s -> s?.state ?: flowOf(ChatSession.UiState()) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ChatSession.UiState())
+    val sessionState: StateFlow<AgentUiState> = _piUi.asStateFlow()
 
     /** Lightweight stream snapshot for the thread chrome (mirrors ChatViewModel). */
     val streamActive: StateFlow<Boolean> = sessionState
@@ -165,30 +167,9 @@ class DirectChatViewModel : ViewModel() {
     val attachmentError: StateFlow<String?> = _attachmentError.asStateFlow()
     fun clearAttachmentError() { _attachmentError.value = null }
 
-    // Audit fix (2026-11-03): session-build failures (undecryptable key,
-    // settings read failure) used to vanish — the session simply never
-    // appeared and sends silently timed out. They surface here now.
+    // Surface provider/engine errors when sending.
     private val _sessionError = MutableStateFlow<String?>(null)
     val sessionError: StateFlow<String?> = _sessionError.asStateFlow()
-
-    // Native-engine action approvals, mirroring ChatViewModel: direct
-    // chats disable file tools, but the session still routes tool calls
-    // (fetch/web) through the same dispatcher.
-    private var pendingApprovalDeferred: CompletableDeferred<Boolean>? = null
-    private val _pendingApproval = MutableStateFlow<ChatSession.ApprovalPrompt?>(null)
-    val pendingApproval: StateFlow<ChatSession.ApprovalPrompt?> = _pendingApproval.asStateFlow()
-
-    fun answerApproval(approved: Boolean) {
-        pendingApprovalDeferred?.complete(approved)
-        pendingApprovalDeferred = null
-        _pendingApproval.value = null
-    }
-
-    private fun denyPendingApproval() {
-        pendingApprovalDeferred?.complete(false)
-        pendingApprovalDeferred = null
-        _pendingApproval.value = null
-    }
 
     private val _webOn = MutableStateFlow(false)
     val webSearchOn: StateFlow<Boolean> = _webOn.asStateFlow()
@@ -287,72 +268,17 @@ class DirectChatViewModel : ViewModel() {
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
     init {
-        // The session follows (active conversation, default provider): any change
-        // closes the old session and builds a fresh one. This also covers the
-        // init race where the provider list arrives before the active id.
         viewModelScope.launch {
-            val providerFlow = graph.providers.observeAll()
+            graph.providers.observeAll()
                 .map { list -> list.firstOrNull { it.isDefault } ?: list.firstOrNull() }
-                .distinctUntilChanged { old, new ->
-                    // Same rule as ChatViewModel: every field feeding the
-                    // built client must participate, or edits to it are
-                    // silently ignored until another field changes.
-                    old?.id == new?.id && old?.apiKeyEnc == new?.apiKeyEnc &&
-                        old?.baseUrl == new?.baseUrl && old?.model == new?.model &&
-                        old?.temperature == new?.temperature &&
-                        old?.maxTokens == new?.maxTokens &&
-                        old?.extraHeaders == new?.extraHeaders
-                }
-            kotlinx.coroutines.flow.combine(_activeId, providerFlow) { id, config -> id to config }
-                .collectLatest { (id, config) ->
-                    denyPendingApproval()
-                    _session.value?.close()
-                    _session.value = null
-                    if (id != null && config != null) {
-                        try {
-                            val runtime = graph.providers.runtimeConfig(config.id)
-                            if (runtime == null) {
-                                // Was a silent dead end: the provider
-                                // exists but its key cannot be read.
-                                _sessionError.value =
-                                    "The provider could not be started (its saved key could not be read). Open Providers and re-save it."
-                            } else {
-                                _sessionError.value = null
-                                val client = graph.fallbackAiClient() ?: ProviderClientFactory.create(runtime)
-                                val thinking = runCatching { graph.settings.settings.first().thinkingLevel }
-                                    .getOrDefault(ThinkingLevel.NORMAL)
-                                val s = ChatSession(
-                                    projectId = id,
-                                    fs = RealProjectFileSystem(conversationDir(id)),
-                                    chatRepo = graph.chat,
-                                    mutationRepo = null,
-                                    artifactManager = null,
-                                    provider = config,
-                                    client = client,
-                                    thinkingLevel = thinking,
-                                    directChat = true,
-                                )
-                                s.historyProvider = { graph.chat.historyWindow(id) }
-                                s.providerConfigLookup = { providerId -> graph.providers.get(providerId) }
-                                s.webSearchEnabledProvider = { _webOn.value && webSearchAvailable.value }
-                                s.projectContextProvider = { "" }
-                                s.approvalRequester = { prompt ->
-                                    val deferred = CompletableDeferred<Boolean>()
-                                    pendingApprovalDeferred = deferred
-                                    _pendingApproval.value = prompt
-                                    deferred.await()
-                                }
-                                _session.value = s
-                            }
-                        } catch (e: kotlinx.coroutines.CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            // A throwing build used to cancel this
-                            // collector — the session never appeared and
-                            // every later send silently timed out.
-                            _sessionError.value =
-                                "Chat could not be started: ${e.message?.take(160) ?: "unknown error"}"
-                        }
+                .collect { config ->
+                    if (config != null) {
+                        val runtime = runCatching { graph.providers.runtimeConfig(config.id) }.getOrNull()
+                        _sessionError.value = if (runtime == null) {
+                            "The provider could not be started (its saved key could not be read). Open Providers and re-save it."
+                        } else null
+                    } else {
+                        _sessionError.value = null
                     }
                 }
         }
@@ -461,7 +387,7 @@ class DirectChatViewModel : ViewModel() {
         updateMeta(id) { it.copy(title = title.trim().takeIf { it.isNotBlank() }) }
 
     fun selectConversation(id: String) {
-        if (_activeId.value == id && _session.value != null) return
+        if (_activeId.value == id) return
         activate(id)
     }
 
@@ -512,36 +438,27 @@ class DirectChatViewModel : ViewModel() {
     }
 
     override fun onCleared() {
-        denyPendingApproval()
-        _session.value?.close()
-        _session.value = null
+        piJob?.cancel()
         super.onCleared()
     }
 
     fun deleteConversation(id: String) {
         viewModelScope.launch(Dispatchers.IO) {
             if (_activeId.value == id) {
-                // Deleting the ACTIVE conversation mid-turn let the
-                // in-flight turn's finalize re-insert its assistant
-                // message afterwards — the deleted conversation came
-                // back as a one-message ghost (audit 2026-11-03).
-                // Cancel the turn and wait (bounded) for it to stop
-                // before removing anything.
-                val session = _session.value
-                session?.cancel()
-                if (session != null) {
+                piJob?.cancel()
+                runCatching {
                     kotlinx.coroutines.withTimeoutOrNull(2_000) {
-                        session.state.first { !it.streaming }
+                        _piUi.first { !it.streaming }
                     }
                 }
             }
+            runCatching { graph.piChatBridge.forget(id) }
             graph.chat.deleteForProject(id)
             graph.conversationMeta.delete(id)
             runCatching { conversationDir(id).deleteRecursively() }
             withContext(Dispatchers.Main) {
                 refreshConversations(force = true)
                 if (_activeId.value == id) {
-                    // Activate the most recent remaining conversation, or a fresh one.
                     activate(_conversations.value.firstOrNull()?.id ?: newId())
                 }
             }
@@ -549,16 +466,26 @@ class DirectChatViewModel : ViewModel() {
     }
 
     fun send(text: String, uris: List<Uri>) {
-        viewModelScope.launch {
-            // The session rebuilds briefly on conversation switch; wait for it
-            // instead of dropping the message. Null after the timeout means no
-            // provider is configured (the UI disables send in that state).
-            val session = kotlinx.coroutines.withTimeoutOrNull(10_000) {
-                _session.first { it != null }
-            } ?: run {
-                // Was a silent drop after a 10 s wait. Say why.
+        if (piJob?.isActive == true) return
+        val trimmed = text.trim()
+        if (trimmed.isEmpty() && uris.isEmpty()) return
+        piJob = viewModelScope.launch {
+            val id = _activeId.value ?: newId().also { _activeId.value = it }
+            val provider = graph.providers.getDefault()
+                ?: graph.providers.observeAll().first().firstOrNull()
+            if (provider == null) {
                 _attachmentError.value = _sessionError.value
                     ?: "No provider is available yet — add or fix a provider in Settings, then try again."
+                return@launch
+            }
+            val runtime = graph.providers.runtimeConfig(provider.id)
+            val thinking = runCatching { graph.settings.settings.first().thinkingLevel }
+                .getOrDefault(ThinkingLevel.NORMAL)
+            val mapped = runtime?.let { PiProviderMapping.forRuntime(it, thinking) }
+            if (runtime == null || mapped == null) {
+                _piUi.value = AgentUiState(
+                    error = AiError(AiError.Kind.UNKNOWN, "This provider is not supported by the Pi engine yet."),
+                )
                 return@launch
             }
             val prepared = prepareAttachments(uris)
@@ -566,31 +493,171 @@ class DirectChatViewModel : ViewModel() {
                 _attachmentError.value = prepared.error
                 return@launch
             }
-            session.send(text, prepared.payloads, prepared.metadata)
+            val persisted = runCatching {
+                graph.chat.upsert(
+                    ChatMessage(
+                        id = UUID.randomUUID().toString(),
+                        projectId = id,
+                        role = MessageRole.USER,
+                        content = trimmed,
+                        attachments = prepared.metadata,
+                    ),
+                )
+            }
+            if (persisted.isFailure && persisted.exceptionOrNull() !is kotlinx.coroutines.CancellationException) {
+                _piUi.value = AgentUiState(
+                    error = AiError(AiError.Kind.UNKNOWN, "Your message could not be saved."),
+                )
+                return@launch
+            }
+            val piImages = prepared.payloads
+                .filter { it.isImage && !it.base64.isNullOrBlank() }
+                .map { PiEngine.ImageAttachment(data = it.base64!!, mimeType = it.mimeType) }
+            val attachNote = buildString {
+                val textPayloads = prepared.payloads.filter { !it.isImage && !it.text.isNullOrBlank() }
+                var budget = 80_000
+                for (p in textPayloads) {
+                    if (budget <= 0) break
+                    val full = p.text!!
+                    val chunk = full.take(minOf(40_000, budget))
+                    append("\n\n[Attachment: ").append(p.name).append("]\n").append(chunk)
+                    if (full.length > chunk.length) {
+                        append("\n…[inline excerpt truncated]")
+                    }
+                    budget -= chunk.length
+                }
+            }
+            val systemPrompt = buildDirectSystemPrompt()
+            _piUi.value = AgentUiState(streaming = true, statusLine = "Thinking…")
+            val snapFlow = MutableStateFlow<com.anvex.core.android.runtime.pi.PiChatBridge.Snapshot?>(null)
+            val snapCollector = launch {
+                snapFlow.collect { snap ->
+                    if (snap != null) {
+                        _piUi.value = AgentUiState(
+                            streaming = true,
+                            streamText = snap.streamText,
+                            streamReasoning = snap.streamReasoning,
+                            statusLine = snap.statusLine,
+                        )
+                        delay(80L)
+                    }
+                }
+            }
+            try {
+                val outcome = graph.piChatBridge.runTurn(
+                    chatKey = id,
+                    projectRoot = conversationDir(id),
+                    prompt = trimmed + attachNote,
+                    providerName = mapped.providerName,
+                    modelId = mapped.modelId,
+                    thinkingLevel = thinking,
+                    apiKey = runtime.apiKey,
+                    modelsJson = mapped.modelsJson,
+                    images = piImages,
+                    systemPrompt = systemPrompt,
+                    noTools = true,
+                    approvalPrompt = PiEngine.ApprovalPrompt { false },
+                    onSnapshot = { snap -> snapFlow.value = snap },
+                )
+                snapCollector.cancel()
+                val pricedUsage = outcome.usage?.let { u ->
+                    val inputPrice = provider.inputPricePerMillion
+                    val outputPrice = provider.outputPricePerMillion
+                    if (inputPrice == null && outputPrice == null) u
+                    else u.copy(
+                        costUsd = (u.promptTokens * (inputPrice ?: 0.0) + u.completionTokens * (outputPrice ?: 0.0)) / 1_000_000.0,
+                    )
+                }
+                val reasoningText = outcome.reasoning.takeIf { it.isNotBlank() }?.take(20_000)
+                if (outcome.success) {
+                    if (outcome.finalText.isNotBlank()) {
+                        graph.chat.upsert(
+                            ChatMessage(
+                                id = UUID.randomUUID().toString(),
+                                projectId = id,
+                                role = MessageRole.ASSISTANT,
+                                content = outcome.finalText,
+                                model = mapped.modelId,
+                                providerId = provider.id,
+                                usage = pricedUsage,
+                                thinkingLevel = thinking.name,
+                                reasoning = reasoningText,
+                            ),
+                        )
+                    }
+                    _piUi.value = AgentUiState()
+                } else {
+                    val errText = outcome.error ?: "Pi run failed."
+                    if (outcome.finalText.isNotBlank()) {
+                        graph.chat.upsert(
+                            ChatMessage(
+                                id = UUID.randomUUID().toString(),
+                                projectId = id,
+                                role = MessageRole.ASSISTANT,
+                                content = outcome.finalText + "\n\n[Stopped early: $errText]",
+                                model = mapped.modelId,
+                                providerId = provider.id,
+                                usage = pricedUsage,
+                                thinkingLevel = thinking.name,
+                                reasoning = reasoningText,
+                            ),
+                        )
+                    }
+                    _piUi.value = AgentUiState(
+                        error = AiError(AiError.Kind.UNKNOWN, errText),
+                        engineError = outcome.error,
+                    )
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _piUi.value = AgentUiState(
+                    error = AiError(AiError.Kind.UNKNOWN, "Chat failed: ${e.message ?: e.javaClass.simpleName}"),
+                )
+            } finally {
+                if (_piUi.value.streaming) {
+                    _piUi.value = _piUi.value.copy(streaming = false, streamText = "", streamReasoning = "", statusLine = null)
+                }
+            }
+        }
+    }
+
+    private suspend fun buildDirectSystemPrompt(): String = buildString {
+        append(
+            "You are Anvex, a helpful AI assistant running inside the Anvex Android app. " +
+                "This is a direct conversation with no project workspace or tools attached. " +
+                "Answer directly in concise Markdown. Reply in the language of the user's latest message " +
+                "(Persian in, Persian out). Keep code, identifiers, and file names in English.",
+        )
+        val appSettings = runCatching { graph.settings.settings.first() }.getOrNull()
+        if (appSettings?.memoryEnabled == true) {
+            val memBlock = runCatching { graph.memory.promptBlock() }.getOrDefault("")
+            if (memBlock.isNotBlank()) {
+                append("\n\n<user_memory>\n").append(memBlock).append("\n</user_memory>")
+            }
+        }
+        val customInstr = appSettings?.customInstructions.orEmpty()
+        if (customInstr.isNotBlank()) {
+            append("\n\n<user_instructions>\n").append(customInstr.trim().take(4_000)).append("\n</user_instructions>")
         }
     }
 
     fun cancel() {
-        // Stop revokes a parked approval as well (audit round 2, NEW-2,
-        // mirroring ChatViewModel.cancel).
-        denyPendingApproval()
-        _session.value?.cancel()
+        piJob?.cancel()
     }
 
     /**
      * True retry (audit 2026-11-03): resends the last user turn WITH its
      * original attachments and drops the failed turn's persisted error
-     * stub first — the screen's old resend lost the attachments and
-     * left the error row in the thread (and in the model's history).
-     * Mirrors ChatViewModel.retryLast.
+     * stub first.
      */
     fun retryLast() {
         if (sessionState.value.streaming) return
-        val lastUser = messages.value.lastOrNull { it.role == com.anvex.core.model.MessageRole.USER } ?: return
+        val lastUser = messages.value.lastOrNull { it.role == MessageRole.USER } ?: return
         viewModelScope.launch {
             val id = _activeId.value ?: return@launch
             val history = graph.chat.observeRecentForProject(id).first()
-            history.filter { it.createdAt > lastUser.createdAt && it.role == com.anvex.core.model.MessageRole.ASSISTANT && it.error != null }
+            history.filter { it.createdAt > lastUser.createdAt && it.role == MessageRole.ASSISTANT && it.error != null }
                 .forEach { runCatching { graph.chat.delete(it.id) } }
             val uris = lastUser.attachments.mapNotNull { runCatching { Uri.parse(it.uri) }.getOrNull() }
             send(lastUser.content, uris)
@@ -599,7 +666,7 @@ class DirectChatViewModel : ViewModel() {
 
     /** Clear every error surface this VM owns (session + attachment + build). */
     fun clearError() {
-        _session.value?.clearError()
+        _piUi.value = _piUi.value.copy(error = null, engineError = null)
         _attachmentError.value = null
         _sessionError.value = null
     }

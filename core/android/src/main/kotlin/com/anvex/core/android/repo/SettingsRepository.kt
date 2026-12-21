@@ -200,7 +200,7 @@ class SettingsRepository(private val context: Context) {
             webToolsEnabled = p[Keys.WEB_TOOLS] ?: true,
             nodeBackend = p[Keys.NODE_BACKEND]?.let { runCatching { NodeBackend.valueOf(it) }.getOrNull() } ?: NodeBackend.IN_APP,
             termuxBridgeEnabled = p[Keys.TERMUX_BRIDGE] ?: false,
-            agentEngine = p[Keys.AGENT_ENGINE]?.let { runCatching { AgentEngine.valueOf(it) }.getOrNull() } ?: AgentEngine.PI,
+            agentEngine = AgentEngine.PI,
             atelierAccent = p[Keys.ATELIER_ACCENT]?.let { runCatching { AtelierAccent.valueOf(it) }.getOrNull() } ?: AtelierAccent.ORANGE,
             autoUpdateCheck = p[Keys.AUTO_UPDATE_CHECK] ?: true,
             autoBackupEnabled = p[Keys.AUTO_BACKUP] ?: true,

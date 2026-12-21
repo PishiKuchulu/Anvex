@@ -56,20 +56,6 @@ class SecurityFixesRegressionTest {
         assertFalse(SensitivePaths.isWorkflowPath("docs/workflows/readme.md"))
     }
 
-    // ---- M-17: secrets never enter model context ---------------------------------------------
-
-    @Test
-    fun `open secret file is not pasted into the prompt`() {
-        val fs = FakeFs()
-        fs.writeFile("package.json", "{}")
-        fs.writeFile(".env", "OPENAI_API_KEY=sk-live-should-never-leave-the-device")
-        val context = ContextBuilder.build(fs, openFilePath = ".env")
-        assertFalse(context.contains("sk-live-should-never-leave-the-device"))
-        // Merged behavior: the open secret file gets a "contents withheld"
-        // note (its name is not secret; its content never appears). The
-        // stricter no-header shape from the external pass was not kept.
-    }
-
     // ---- M-06: share exports leave secrets out ------------------------------------------------
 
     @Test

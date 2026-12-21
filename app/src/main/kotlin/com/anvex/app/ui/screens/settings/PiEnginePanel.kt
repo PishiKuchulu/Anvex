@@ -25,8 +25,6 @@ import com.anvex.app.i18n.tr
 import com.anvex.app.ui.components.AnvexCard
 import com.anvex.app.ui.components.AnvexSectionHeader
 import com.anvex.core.android.AppGraph
-import com.anvex.core.android.repo.AgentEngine
-import com.anvex.core.android.repo.AppSettings
 import com.anvex.core.android.runtime.node.NodeMobileRuntime
 import com.anvex.core.android.runtime.pi.PiEngine
 import com.anvex.core.android.runtime.pi.PiProviderMapping
@@ -48,7 +46,6 @@ fun PiEnginePanel() {
     val graph = remember { AppGraph.get() }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val settings by graph.settings.settings.collectAsStateWithLifecycle(initialValue = AppSettings())
 
     var running by remember { mutableStateOf(false) }
     var promptText by remember {
@@ -62,38 +59,20 @@ fun PiEnginePanel() {
     val runCompleteText = tr("Pi run complete")
     val runFailedText = tr("Pi run failed")
 
-    AnvexSectionHeader(tr("Agent engine"), tr("Choose which engine runs agent tasks"))
+    AnvexSectionHeader(tr("Agent engine"), tr("Pi coding agent is the active engine for all chats and agent tasks"))
     AnvexCard(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
-        Column {
-            ListItem(
-                headlineContent = { Text(tr("Native harness")) },
-                supportingContent = { Text("Anvex DurableTaskEngine") },
-                leadingContent = {
-                    RadioButton(
-                        selected = settings.agentEngine == AgentEngine.NATIVE,
-                        onClick = { scope.launch { graph.settings.setAgentEngine(AgentEngine.NATIVE) } },
-                    )
-                },
-            )
-            ListItem(
-                headlineContent = { Text(tr("Pi (experimental)")) },
-                supportingContent = {
-                    Text(
-                        when {
-                            !NodeMobileRuntime.isBundledAvailable() -> "Node.js runtime unavailable on this device"
-                            PiRuntime.isInstalled(context) -> "Pi ${PiRuntime.RUNTIME_VERSION} — installed"
-                            else -> "Pi ${PiRuntime.RUNTIME_VERSION} — installs on first run"
-                        },
-                    )
-                },
-                leadingContent = {
-                    RadioButton(
-                        selected = settings.agentEngine == AgentEngine.PI,
-                        onClick = { scope.launch { graph.settings.setAgentEngine(AgentEngine.PI) } },
-                    )
-                },
-            )
-        }
+        ListItem(
+            headlineContent = { Text(tr("Pi agent engine")) },
+            supportingContent = {
+                Text(
+                    when {
+                        !NodeMobileRuntime.isBundledAvailable() -> "Node.js runtime unavailable on this device"
+                        PiRuntime.isInstalled(context) -> "Pi ${PiRuntime.RUNTIME_VERSION} — installed"
+                        else -> "Pi ${PiRuntime.RUNTIME_VERSION} — installs on first run"
+                    },
+                )
+            },
+        )
     }
 
     AnvexSectionHeader(tr("Pi engine test"), tr("Run a real task with the default provider in a sandbox folder. Tool calls pass through the approval gateway."))

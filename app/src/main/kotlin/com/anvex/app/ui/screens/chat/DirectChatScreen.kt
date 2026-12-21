@@ -215,18 +215,6 @@ fun DirectChatScreen(nav: NavController) {
     val activeTitle = (conversations + archivedConversations).firstOrNull { it.id == activeId }?.title ?: tr("Chat")
 
     // Approval dialog (audit round 2, R2-1/NEW-1): the VM has always
-    // parked approval requests for direct chat, but this screen never
-    // rendered them — every approval-gated action stalled for the full
-    // 45 s bridge timeout and was then silently denied. Same shared
-    // fail-closed component as the project chat.
-    val pendingApproval by vm.pendingApproval.collectAsStateWithLifecycle()
-    pendingApproval?.let { prompt ->
-        com.anvex.app.ui.components.ApprovalDialog(
-            summary = prompt.summary,
-            detail = prompt.detail,
-        ) { approved -> vm.answerApproval(approved) }
-    }
-
     // v4.4.5 (smoothness): follow the tail only when already at the bottom.
     // v4.6: edge-based pinned check (isPinnedToBottom, shared with the project
     // chat) and never while the user is scrolling. P-05: this effect keys
@@ -1072,7 +1060,7 @@ private fun DirectMessageBubble(msg: ChatMessage, onShowActions: () -> Unit = {}
  */
 @Composable
 private fun DirectStreamingBubble(
-    session: StateFlow<com.anvex.core.android.session.ChatSession.UiState>,
+    session: StateFlow<com.anvex.core.android.session.AgentUiState>,
     listState: LazyListState,
 ) {
     val s by session.collectAsStateWithLifecycle()

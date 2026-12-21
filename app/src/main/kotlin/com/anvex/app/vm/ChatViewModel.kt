@@ -13,13 +13,13 @@ import androidx.lifecycle.viewModelScope
 import com.anvex.core.ai.AiError
 import com.anvex.core.ai.ProviderClientFactory
 import com.anvex.core.android.AppGraph
-import com.anvex.core.android.repo.AgentEngine
 import com.anvex.core.android.repo.ChatRepository
 import com.anvex.core.android.runtime.pi.PiEngine
 import com.anvex.core.android.runtime.pi.PiProviderMapping
 import com.anvex.core.android.runtime.pi.PiToolMapping
-import com.anvex.core.android.session.ChatSession
-import com.anvex.core.engine.ArtifactRunner
+import com.anvex.core.android.session.AgentActionUi
+import com.anvex.core.android.session.AgentArtifactUi
+import com.anvex.core.android.session.AgentUiState
 import com.anvex.core.model.ChatMessage
 import com.anvex.core.model.AttachmentKind
 import com.anvex.core.model.AttachmentMeta
@@ -50,8 +50,9 @@ import kotlinx.coroutines.withContext
 import java.util.UUID
 
 /**
- * Chat + workbench orchestration for one project. Owns the [ChatSession]
- * (provider stream -> parser -> filesystem) and exposes combined UI state.
+ * Chat + workbench orchestration for one project, powered exclusively by the
+ * Pi coding agent engine. Exposes live [AgentUiState], persisted messages,
+ * approvals, and journaled file-mutation diff/revert state.
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 private const val MAX_PDF_PAGES = 6
@@ -129,32 +130,9 @@ class ChatViewModel(
         .map { list -> list.firstOrNull { it.id == projectId } }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
-    private val _session = MutableStateFlow<ChatSession?>(null)
-    val session: StateFlow<ChatSession?> = _session
-
-    private val nativeSessionState: StateFlow<ChatSession.UiState> = _session
-        .flatMapLatest { s -> s?.state ?: flowOf(ChatSession.UiState()) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ChatSession.UiState())
-
-    // v4.10: Pi engine chat path. When the Pi engine is selected, sends
-    // route to PiChatBridge and the streaming UI is driven by _piUi
-    // (same UiState shape, so the screen needs no engine awareness).
-    private val _piUi = MutableStateFlow(ChatSession.UiState())
+    private val _piUi = MutableStateFlow(AgentUiState())
     private var piFilesRevision = 0
-    val engineIsPi: StateFlow<Boolean> = graph.settings.settings
-        .map { it.agentEngine == AgentEngine.PI }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
-
-    val sessionState: StateFlow<ChatSession.UiState> =
-        combine(nativeSessionState, _piUi, engineIsPi) { native, pi, isPi -> if (isPi) pi else native }
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ChatSession.UiState())
-
-    @Volatile
-    private var piActive = true
-
-    init {
-        viewModelScope.launch { engineIsPi.collect { piActive = it } }
-    }
+    val sessionState: StateFlow<AgentUiState> = _piUi.asStateFlow()
 
     private var piJob: Job? = null
     private var pendingPiDeferred: CompletableDeferred<Boolean>? = null
@@ -166,30 +144,6 @@ class ChatViewModel(
         pendingPiDeferred?.complete(approved)
         pendingPiDeferred = null
         _pendingPiApproval.value = null
-    }
-
-    // Native-engine action approvals (audit fix, 2026-11-03): mirrors the
-    // Pi approval pattern above. When the agent attempts an action the
-    // safety policy classifies as needing approval (destructive shell,
-    // oversized writes, unknown types), ChatSession's approvalRequester
-    // parks a summary here and suspends until the user answers; the
-    // session-side wait is bounded and denies on timeout.
-    private var pendingApprovalDeferred: CompletableDeferred<Boolean>? = null
-    private val _pendingApproval = MutableStateFlow<ChatSession.ApprovalPrompt?>(null)
-    /** A native-engine action waiting for the user's approval (rendered by ChatScreen). */
-    val pendingApproval: StateFlow<ChatSession.ApprovalPrompt?> = _pendingApproval.asStateFlow()
-
-    fun answerApproval(approved: Boolean) {
-        pendingApprovalDeferred?.complete(approved)
-        pendingApprovalDeferred = null
-        _pendingApproval.value = null
-    }
-
-    /** Deny and clear any parked approval (session rebuild / VM teardown). */
-    private fun denyPendingApproval() {
-        pendingApprovalDeferred?.complete(false)
-        pendingApprovalDeferred = null
-        _pendingApproval.value = null
     }
 
     /**
@@ -290,82 +244,9 @@ class ChatViewModel(
         graph.mutations.observeForProject(projectId)
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    init {
-        // Provider configuration can change while this ViewModel is alive. Rebuild the
-        // session when the selected/default provider changes instead of leaving a stale
-        // null session after the user configures a provider from the same screen.
-        viewModelScope.launch {
-            graph.providers.observeAll()
-                .map { list -> list.firstOrNull { it.isDefault } ?: list.firstOrNull() }
-                .distinctUntilChanged { old, new ->
-                    // The client is built ONCE from the full runtime config,
-                    // so every field that feeds it must participate in the
-                    // comparison — editing only the temperature, token cap
-                    // or headers used to keep the stale values for all chats
-                    // until some compared field happened to change.
-                    old?.id == new?.id && old?.apiKeyEnc == new?.apiKeyEnc &&
-                        old?.baseUrl == new?.baseUrl && old?.model == new?.model &&
-                        old?.temperature == new?.temperature &&
-                        old?.maxTokens == new?.maxTokens &&
-                        old?.extraHeaders == new?.extraHeaders
-                }
-                .collectLatest { config ->
-                    denyPendingApproval()
-                    _session.value?.close()
-                    _session.value = null
-                    if (config != null) {
-                        val runtime = graph.providers.runtimeConfig(config.id)
-                        if (runtime != null) {
-                            val client = graph.fallbackAiClient() ?: ProviderClientFactory.create(runtime)
-                            val fs = graph.projects.fileSystemForAsync(projectId)
-                            // Guarded (audit 2026-11-03): an unguarded
-                            // settings read here let a DataStore failure
-                            // cancel the collector, leaving the session
-                            // unbuilt and every send silently dropped.
-                            val thinking = runCatching { graph.settings.settings.first().thinkingLevel }
-                                .getOrDefault(ThinkingLevel.NORMAL)
-                            val s = ChatSession(
-                                projectId = projectId,
-                                fs = fs,
-                                chatRepo = graph.chat,
-                                mutationRepo = graph.mutations,
-                                artifactManager = graph.artifactManager,
-                                provider = config,
-                                client = client,
-                                thinkingLevel = thinking,
-                                onProjectFilesChanged = { graph.projects.refreshType(projectId) },
-                                extras = graph.sessionExtras(),
-                            )
-                            s.historyProvider = { graph.chat.historyWindow(projectId) }
-                            s.providerConfigLookup = { id -> graph.providers.get(id) }
-                            s.webSearchEnabledProvider = { _webOn.value && webSearchAvailable.value }
-                            s.mcpCaller = { server, tool, args -> mcpRunner.call(server, tool, args) }
-                            s.approvalRequester = { prompt ->
-                                val deferred = CompletableDeferred<Boolean>()
-                                pendingApprovalDeferred = deferred
-                                _pendingApproval.value = prompt
-                                deferred.await()
-                            }
-                            s.projectContextProvider = {
-                                val fs = runCatching { graph.projects.fileSystemForAsync(projectId) }.getOrNull()
-                                val base = if (fs == null) "" else ProjectKnowledge.contextBlock(fs, ProjectKnowledge.instructions(graph.context, projectId))
-                                // Enabled skills: their declarative instructions apply to every chat.
-                                val skillBlock = runCatching { graph.reliability.observePlugins().first() }
-                                    .getOrDefault(emptyList())
-                                    .mapNotNull { p -> p.skillInstructions?.takeIf { it.isNotBlank() && p.enabled }?.let { "Skill ${p.name}:\n${it.take(6_000)}" } }
-                                    .joinToString("\n\n")
-                                listOf(base, skillBlock.take(8_000), withContext(Dispatchers.IO) { mcpCatalog() }).filter { it.isNotBlank() }.joinToString("\n\n")
-                            }
-                            _session.value = s
-                        }
-                    }
-                }
-        }
-    }
-
     override fun onCleared() {
-        denyPendingApproval()
-        _session.value?.close()
+        if (pendingPiDeferred != null) answerPiApproval(false)
+        piJob?.cancel()
         super.onCleared()
     }
 
@@ -377,7 +258,6 @@ class ChatViewModel(
     fun setThinkingLevel(level: ThinkingLevel) {
         viewModelScope.launch {
             graph.settings.setThinkingLevel(level)
-            _session.value?.thinkingLevel = level
         }
     }
     private val _attachmentError = MutableStateFlow<String?>(null)
@@ -392,21 +272,7 @@ class ChatViewModel(
             generateImage(command.removePrefix("/image").trim())
             return
         }
-        // v4.10: the Pi engine takes the turn when selected.
-        if (piActive) {
-            piSend(text, selected)
-            return
-        }
-        val session = _session.value ?: return
-        viewModelScope.launch {
-            val prepared = prepareAttachments(selected)
-            if (prepared.error != null) {
-                _attachmentError.value = prepared.error
-                return@launch
-            }
-            session.openFilePath = graph.activeFile(projectId)
-            session.send(text, prepared.payloads, prepared.metadata)
-        }
+        piSend(text, selected)
     }
 
     /**
@@ -418,7 +284,7 @@ class ChatViewModel(
      * The previous replies stay visible in history; nothing is destroyed.
      */
     fun branchFrom(edited: ChatMessage, newText: String) {
-        val session = _session.value ?: return
+        if (piJob?.isActive == true) return
         viewModelScope.launch(Dispatchers.IO) {
             var rolledBack = 0
             var journalCapped = false
@@ -496,8 +362,8 @@ class ChatViewModel(
                         if (journalCapped) " Only the newest 200 journaled changes are kept — older changes after that message were beyond the journal window and were not rolled back." else ""
                     else -> null
                 }
-                session.openFilePath = graph.activeFile(projectId)
-                session.send(newText, emptyList(), emptyList())
+                graph.piChatBridge.forget(projectId)
+                piSend(newText, emptyList())
             }
         }
     }
@@ -830,15 +696,8 @@ class ChatViewModel(
     }
 
     fun cancel() {
-        // Stop must revoke a parked approval too (audit round 2, NEW-2):
-        // the dialog used to stay up after Stop, and an Allow tapped then
-        // executed the gated action inside the cancelled turn. Denying
-        // here completes the deferred as a refusal; the session bridge
-        // additionally re-checks turn liveness before anything proceeds.
-        denyPendingApproval()
         if (pendingPiDeferred != null) answerPiApproval(false)
         if (piJob?.isActive == true) piJob?.cancel()
-        _session.value?.cancel()
     }
 
     /**
@@ -865,14 +724,14 @@ class ChatViewModel(
             val provider = graph.providers.getDefault()
                 ?: graph.providers.observeAll().first().firstOrNull()
             if (provider == null) {
-                _piUi.value = ChatSession.UiState(error = AiError(AiError.Kind.UNKNOWN, "No provider configured."))
+                _piUi.value = AgentUiState(error = AiError(AiError.Kind.UNKNOWN, "No provider configured."))
                 return@launch
             }
             val runtime = graph.providers.runtimeConfig(provider.id)
             val currentThinking = thinkingLevel.value
             val mapped = runtime?.let { PiProviderMapping.forRuntime(it, currentThinking) }
             if (runtime == null || mapped == null) {
-                _piUi.value = ChatSession.UiState(
+                _piUi.value = AgentUiState(
                     error = AiError(AiError.Kind.UNKNOWN, "This provider is not supported by the Pi engine yet."),
                 )
                 return@launch
@@ -890,13 +749,9 @@ class ChatViewModel(
                 staged = null
             } else {
                 val stage = graph.projects.stageLocalCopy(projectId)
-                // v4.10.5 follow-up: capture into a plain local first —
-                // assigning stage.dir (declared File?) directly to the
-                // non-null root failed compilation (no smart cast on the
-                // property chain here).
                 val stageDir = stage.dir
                 if (stageDir == null) {
-                    _piUi.value = ChatSession.UiState(
+                    _piUi.value = AgentUiState(
                         error = AiError(AiError.Kind.UNKNOWN, stage.error
                             ?: "The Pi engine needs a local workspace and this project could not be staged locally."),
                     )
@@ -905,6 +760,7 @@ class ChatViewModel(
                 root = stageDir
                 staged = stageDir
             }
+            val assistantMessageId = UUID.randomUUID().toString()
             val persisted = runCatching {
                 graph.chat.upsert(
                     ChatMessage(
@@ -917,9 +773,7 @@ class ChatViewModel(
                 )
             }
             if (persisted.isFailure && persisted.exceptionOrNull() !is kotlinx.coroutines.CancellationException) {
-                // Same storage-wedge guard as the native session: a failed
-                // user-message write must surface, not kill the turn silently.
-                _piUi.value = ChatSession.UiState(
+                _piUi.value = AgentUiState(
                     error = AiError(AiError.Kind.UNKNOWN, "Your message could not be saved."),
                 )
                 return@launch
@@ -951,16 +805,17 @@ class ChatViewModel(
                 }
             }
             val appendSystemPrompt = buildPiAppendSystemPrompt()
-            _piUi.value = ChatSession.UiState(streaming = true, statusLine = "Pi is starting…", filesRevision = piFilesRevision)
+            val beforeSnapshot = withContext(Dispatchers.IO) { snapshotWorkspaceTextFiles(root) }
+            _piUi.value = AgentUiState(streaming = true, statusLine = "Pi is starting…", filesRevision = piFilesRevision)
             // P-17: the bridge fires a snapshot per engine event, each a
             // full copy of the stream text; publishing every one recomposed
             // the chat at event rate. Snapshots are conflated through a
-            // StateFlow and published at the native engine's 80 ms cadence.
+            // StateFlow and published at the 80 ms cadence.
             val snapFlow = MutableStateFlow<com.anvex.core.android.runtime.pi.PiChatBridge.Snapshot?>(null)
             val snapCollector = launch {
                 snapFlow.collect { snap ->
                     if (snap != null) {
-                        _piUi.value = ChatSession.UiState(
+                        _piUi.value = AgentUiState(
                             streaming = true,
                             streamText = snap.streamText,
                             streamReasoning = snap.streamReasoning,
@@ -993,6 +848,11 @@ class ChatViewModel(
                     onSnapshot = { snap -> snapFlow.value = snap },
                 )
                 snapCollector.cancel()
+                val afterSnapshot = withContext(Dispatchers.IO) { snapshotWorkspaceTextFiles(root) }
+                val diffMutations = diffSnapshots(beforeSnapshot, afterSnapshot, assistantMessageId)
+                if (diffMutations.isNotEmpty()) {
+                    runCatching { graph.mutations.recordAll(projectId, diffMutations) }
+                }
                 // v4.10.5: Pi on a staged copy (cloud projects) — sync
                 // its edits back. Never deletes cloud files; a sync note
                 // rides along so the user sees what landed.
@@ -1017,7 +877,7 @@ class ChatViewModel(
                     if (finalContent.isNotBlank() || toolSummary != null) {
                         graph.chat.upsert(
                             ChatMessage(
-                                id = UUID.randomUUID().toString(),
+                                id = assistantMessageId,
                                 projectId = projectId,
                                 role = MessageRole.ASSISTANT,
                                 content = finalContent,
@@ -1031,7 +891,7 @@ class ChatViewModel(
                         )
                     }
                     piFilesRevision++
-                    _piUi.value = ChatSession.UiState(
+                    _piUi.value = AgentUiState(
                         filesRevision = piFilesRevision,
                         completedArtifact = toolSummary,
                     )
@@ -1041,14 +901,9 @@ class ChatViewModel(
                     piFilesRevision++
                     runCatching { graph.projects.refreshType(projectId) }
                     if (outcome.finalText.isNotBlank() || toolSummary != null) {
-                        // v4.10.5 follow-up: a failed turn used to swallow
-                        // everything Pi had already done — the user saw only
-                        // "Connection error" while edits had already synced
-                        // back. Deliver the partial reply, marked, plus the
-                        // sync report; the error banner stays for Retry.
                         graph.chat.upsert(
                             ChatMessage(
-                                id = UUID.randomUUID().toString(),
+                                id = assistantMessageId,
                                 projectId = projectId,
                                 role = MessageRole.ASSISTANT,
                                 content = outcome.finalText + "\n\n[Pi stopped early: $errText${syncNote?.let { " $it" } ?: ""}]",
@@ -1060,14 +915,14 @@ class ChatViewModel(
                                 reasoning = reasoningText,
                             ),
                         )
-                        _piUi.value = ChatSession.UiState(
+                        _piUi.value = AgentUiState(
                             error = AiError(AiError.Kind.UNKNOWN, errText),
                             engineError = outcome.error,
                             filesRevision = piFilesRevision,
                             completedArtifact = toolSummary,
                         )
                     } else {
-                        _piUi.value = ChatSession.UiState(
+                        _piUi.value = AgentUiState(
                             error = AiError(AiError.Kind.UNKNOWN, errText + (syncNote?.let { " [$it]" } ?: "")),
                             engineError = outcome.error,
                             filesRevision = piFilesRevision,
@@ -1075,10 +930,15 @@ class ChatViewModel(
                     }
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
-                // Cancelling a Pi turn on a staged (SAF) project used to
-                // strand Pi's already-made edits in the staging copy —
-                // the sync-back lived only on the success and exception
-                // paths. Run it under NonCancellable, then rethrow.
+                val afterSnapshot = withContext(Dispatchers.IO) { snapshotWorkspaceTextFiles(root) }
+                val diffMutations = diffSnapshots(beforeSnapshot, afterSnapshot, assistantMessageId)
+                if (diffMutations.isNotEmpty()) {
+                    runCatching {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                            graph.mutations.recordAll(projectId, diffMutations)
+                        }
+                    }
+                }
                 if (staged != null) {
                     runCatching {
                         kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
@@ -1088,16 +948,14 @@ class ChatViewModel(
                 }
                 throw e
             } catch (e: Exception) {
-                // Pi crashed mid-turn: still sync back any edits from the
-                // staging copy so work is not stranded, then report.
                 if (staged != null) {
                     val report = graph.projects.syncBackStagedCopy(projectId, staged)
-                    _piUi.value = ChatSession.UiState(
+                    _piUi.value = AgentUiState(
                         error = AiError(AiError.Kind.UNKNOWN, "Pi run failed: ${e.message ?: e.javaClass.simpleName}. " +
                             "Pi sync: ${report.written} file(s) written back, ${report.unchanged} unchanged, ${report.skipped} skipped."),
                     )
                 } else {
-                    _piUi.value = ChatSession.UiState(
+                    _piUi.value = AgentUiState(
                         error = AiError(AiError.Kind.UNKNOWN, "Pi run failed: ${e.message ?: e.javaClass.simpleName}"),
                     )
                 }
@@ -1144,15 +1002,15 @@ class ChatViewModel(
 
     private fun piToolActionsToArtifacts(
         tools: List<com.anvex.core.android.runtime.pi.PiTranscriptReducer.ToolCallUi>,
-    ): List<ChatSession.ArtifactUi> =
+    ): List<AgentArtifactUi> =
         if (tools.isEmpty()) emptyList()
         else listOf(
-            ChatSession.ArtifactUi(
+            AgentArtifactUi(
                 id = "pi-tools",
                 title = "Agent actions",
                 actions = tools.map { t ->
                     val isFileTool = t.toolName in setOf("read", "write", "edit", "ls")
-                    ChatSession.ActionUi(
+                    AgentActionUi(
                         actionId = t.id,
                         type = t.toolName,
                         filePath = t.target?.takeIf { isFileTool },
@@ -1194,45 +1052,95 @@ class ChatViewModel(
         )
     }
 
+    private fun snapshotWorkspaceTextFiles(root: java.io.File): Map<String, String> {
+        val result = LinkedHashMap<String, String>()
+        if (!root.isDirectory) return result
+        val ignoredDirs = setOf(".git", ".anvex", ".anvex-pi", ".pi", "node_modules", "build", ".gradle", ".idea")
+        val maxFiles = 400
+        val maxFileBytes = 512 * 1024L
+        val rootCanonical = runCatching { root.canonicalFile }.getOrNull() ?: return result
+        fun walk(dir: java.io.File) {
+            if (result.size >= maxFiles) return
+            val children = dir.listFiles() ?: return
+            for (child in children) {
+                if (result.size >= maxFiles) return
+                val name = child.name
+                if (child.isDirectory) {
+                    if (name !in ignoredDirs) walk(child)
+                } else if (child.isFile && child.length() <= maxFileBytes) {
+                    val rel = runCatching { child.canonicalFile.relativeTo(rootCanonical).path.replace('\\', '/') }
+                        .getOrNull() ?: continue
+                    if (com.anvex.core.engine.SensitivePaths.isSensitive(rel)) continue
+                    val bytes = runCatching { child.readBytes() }.getOrNull() ?: continue
+                    if (bytes.any { it == 0.toByte() }) continue
+                    result[rel] = String(bytes, Charsets.UTF_8)
+                }
+            }
+        }
+        walk(rootCanonical)
+        return result
+    }
+
+    private fun diffSnapshots(
+        before: Map<String, String>,
+        after: Map<String, String>,
+        messageId: String,
+    ): List<FileMutation> {
+        val out = ArrayList<FileMutation>()
+        for ((path, afterText) in after) {
+            val beforeText = before[path]
+            when {
+                beforeText == null -> out += FileMutation(
+                    path = path,
+                    operation = MutationOp.CREATE,
+                    before = null,
+                    after = afterText,
+                    source = com.anvex.core.model.MutationSource.AI_FILE_ACTION,
+                    messageId = messageId,
+                )
+                beforeText != afterText -> out += FileMutation(
+                    path = path,
+                    operation = MutationOp.MODIFY,
+                    before = beforeText,
+                    after = afterText,
+                    source = com.anvex.core.model.MutationSource.AI_FILE_ACTION,
+                    messageId = messageId,
+                )
+            }
+        }
+        for ((path, beforeText) in before) {
+            if (!after.containsKey(path)) {
+                out += FileMutation(
+                    path = path,
+                    operation = MutationOp.DELETE,
+                    before = beforeText,
+                    after = null,
+                    source = com.anvex.core.model.MutationSource.AI_FILE_ACTION,
+                    messageId = messageId,
+                )
+            }
+        }
+        return out
+    }
+
     fun retryLast() {
         val lastUser = messages.value.lastOrNull { it.role == MessageRole.USER } ?: return
-        if (sessionState.value.streaming) return // a retry mid-turn is refused by the session anyway
-        if (piActive) {
-            val uris = lastUser.attachments.mapNotNull { runCatching { Uri.parse(it.uri) }.getOrNull() }
-            piSend(lastUser.content, uris)
-            return
-        }
+        if (sessionState.value.streaming) return
         viewModelScope.launch {
-            val uris = lastUser.attachments.mapNotNull { runCatching { Uri.parse(it.uri) }.getOrNull() }
-            val prepared = prepareAttachments(uris)
-            if (prepared.error != null) {
-                _attachmentError.value = "Retry attachments unavailable: ${prepared.error}"
-                return@launch
-            }
-            // Drop the failed turn's persisted error stub before
-            // resending: it used to stay in the thread AND re-enter the
-            // model's history as a prior assistant turn on every retry
-            // (audit 2026-11-03).
             val history = graph.chat.observeRecentForProject(projectId).first()
             history.filter { it.createdAt > lastUser.createdAt && it.role == MessageRole.ASSISTANT && it.error != null }
                 .forEach { runCatching { graph.chat.delete(it.id) } }
-            _session.value?.let { session ->
-                session.openFilePath = graph.activeFile(projectId)
-                session.send(lastUser.content, prepared.payloads, lastUser.attachments)
-            }
+            val uris = lastUser.attachments.mapNotNull { runCatching { Uri.parse(it.uri) }.getOrNull() }
+            piSend(lastUser.content, uris)
         }
     }
 
     /**
-     * Regenerate the last reply: resend the last user turn, and once the
-     * resend is accepted, drop the old copies (the stored user turn and
-     * every assistant reply after it) from storage. The history stays at
-     * one user + one assistant turn instead of growing a duplicate — and
-     * a refused resend deletes nothing.
+     * Regenerate the last reply: resend the last user turn through Pi, and
+     * once the resend is accepted, drop the old copies (the stored user turn
+     * and every assistant reply after it) from storage.
      */
     fun regenerateLast() {
-        val session = _session.value
-        if (session == null && !piActive) return
         if (sessionState.value.streaming) return
         val all = messages.value
         val lastUserIdx = all.indexOfLast { it.role == MessageRole.USER }
@@ -1240,46 +1148,14 @@ class ChatViewModel(
         val lastUser = all[lastUserIdx]
         val stale = all.drop(lastUserIdx)
         viewModelScope.launch {
+            if (piJob?.isActive == true) {
+                _attachmentError.value =
+                    "Could not regenerate right now — your messages were kept. Try again in a moment."
+                return@launch
+            }
             val uris = lastUser.attachments.mapNotNull { runCatching { Uri.parse(it.uri) }.getOrNull() }
-            val prepared = prepareAttachments(uris)
-            if (prepared.error != null) {
-                _attachmentError.value = "Regenerate attachments unavailable: ${prepared.error}"
-                return@launch
-            }
-            // Audit fix (2026-11-03): the stale rows — the stored user
-            // message itself plus every reply — used to be deleted BEFORE
-            // the resend. If the send was then refused (session rebuilt or
-            // marked busy in between), the user's message was gone for
-            // good. The accepted send re-persists the user message, so
-            // deletion happens only after acceptance; on refusal the
-            // thread stays exactly as it was.
-            if (piActive) {
-                if (piJob?.isActive == true) {
-                    _attachmentError.value =
-                        "Could not regenerate right now — your messages were kept. Try again in a moment."
-                    return@launch
-                }
-                // Pi keeps its own transcript; drop the stored Pi session
-                // too so regenerate does not answer inside the old context.
-                graph.piChatBridge.forget(projectId)
-                if (piSend(lastUser.content, uris)) {
-                    stale.forEach { runCatching { graph.chat.delete(it.id) } }
-                }
-                return@launch
-            }
-            val liveSession = _session.value ?: return@launch
-            liveSession.openFilePath = graph.activeFile(projectId)
-            // Round 2 (NEW-5): the stale ids travel WITH the send so the
-            // turn's history snapshot excludes them — deletion below lands
-            // after acceptance and used to race the snapshot, re-feeding
-            // the replaced exchange to the model.
-            val accepted = liveSession.send(
-                lastUser.content,
-                prepared.payloads,
-                lastUser.attachments,
-                excludeHistoryIds = stale.map { it.id }.toSet(),
-            )
-            if (accepted) {
+            graph.piChatBridge.forget(projectId)
+            if (piSend(lastUser.content, uris)) {
                 stale.forEach { runCatching { graph.chat.delete(it.id) } }
             } else {
                 _attachmentError.value =
@@ -1368,7 +1244,7 @@ class ChatViewModel(
                             "project, but you do NOT have access to the project's files in this conversation. " +
                             "Answer from the question alone, and say so if file details would be needed.",
                         turns = listOf(com.anvex.core.ai.ChatTurn(MessageRole.USER, question.content)),
-                        thinkingLevel = _session.value?.thinkingLevel ?: thinkingLevel.value,
+                        thinkingLevel = thinkingLevel.value,
                     )
                 ).collect { event ->
                     when (event) {
@@ -1475,28 +1351,22 @@ class ChatViewModel(
     }
 
     fun clearError() {
-        _session.value?.clearError()
+        _piUi.value = _piUi.value.copy(error = null, engineError = null)
     }
 
     fun pendingChanges(): List<com.anvex.core.model.FileMutation> =
-        _session.value?.pendingChanges ?: emptyList()
+        persistedMutations.value
 
-    /** Engine-journal entries evicted by the log bounds this session (review UI warns when > 0). */
-    fun droppedMutations(): Int = _session.value?.droppedMutations ?: 0
+    /** Engine-journal entries evicted by the log bounds this session (always 0 on Pi). */
+    fun droppedMutations(): Int = 0
 
-    /**
-     * v4.0 audit fix: cheap snapshot for recomposition — prefers the persisted mutation
-     * journal (already a StateFlow) and only consults the session when no journal rows
-     * exist yet (the live session holds in-flight changes before they are journaled).
-     */
     fun pendingChangesSnapshot(
         persisted: List<com.anvex.core.model.FileMutation> = persistedMutations.value,
-    ): List<com.anvex.core.model.FileMutation> =
-        if (persisted.isNotEmpty()) persisted else _session.value?.pendingChanges ?: emptyList()
+    ): List<com.anvex.core.model.FileMutation> = persisted
 
-    /** Active editor file — focuses the AI context (v1.1 §25). */
+    /** Active editor file — focuses the AI context. */
     fun setActiveFile(path: String?) {
-        _session.value?.openFilePath = path
+        graph.setActiveFile(projectId, path)
     }
 
     /** B-2 fix (v1.1): suspend file read on IO — never runBlocking on main. */
@@ -1506,21 +1376,57 @@ class ChatViewModel(
         }
 
     fun revertChange(path: String) {
-        viewModelScope.launch {
-            _session.value?.revertChange(path)
-            graph.projects.refreshType(projectId)
-        }
+        revertChange(path) {}
     }
 
     /**
-     * F4 (batch review): revert with a result callback — the review screen
-     * marks a file Reverted only when its journal revert actually succeeded,
-     * never optimistically.
+     * F4 (batch review): revert from the persisted mutation journal with a
+     * result callback — marks a file Reverted only when the revert succeeded.
      */
     fun revertChange(path: String, onResult: (Boolean) -> Unit) {
         viewModelScope.launch {
-            val ok = _session.value?.revertChange(path) ?: false
-            graph.projects.refreshType(projectId)
+            val ok = withContext(Dispatchers.IO) {
+                val latest = persistedMutations.value
+                    .filter { it.path == path }
+                    .maxByOrNull { it.timestamp }
+                    ?: return@withContext false
+                runCatching {
+                    val fs = graph.projects.fileSystemForAsync(projectId)
+                    when {
+                        latest.before != null -> {
+                            val current = fs.readFile(path)
+                            fs.writeFile(path, latest.before!!)
+                            graph.recordUserEdit(projectId, path, current, latest.before!!)
+                            true
+                        }
+                        latest.operation == MutationOp.CREATE -> {
+                            val current = fs.readFile(path)
+                            val deleted = fs.delete(path, recursive = false)
+                            if (deleted) {
+                                graph.mutations.recordAll(
+                                    projectId,
+                                    listOf(
+                                        FileMutation(
+                                            path = path,
+                                            operation = MutationOp.DELETE,
+                                            before = current,
+                                            after = null,
+                                            source = com.anvex.core.model.MutationSource.USER_EDIT,
+                                        ),
+                                    ),
+                                )
+                            }
+                            deleted
+                        }
+                        else -> false
+                    }
+                }.getOrDefault(false)
+            }
+            if (ok) {
+                piFilesRevision++
+                _piUi.value = _piUi.value.copy(filesRevision = piFilesRevision)
+            }
+            runCatching { graph.projects.refreshType(projectId) }
             onResult(ok)
         }
     }
@@ -1573,26 +1479,6 @@ class ChatViewModel(
     ) {
         viewModelScope.launch {
             val outcome = withContext(Dispatchers.IO) {
-                // 1) Existing revert mechanism, when it restores exactly this version.
-                val session = _session.value
-                val latest = session?.pendingChanges?.firstOrNull { it.path == path }
-                if (latest != null && latest.before != null && latest.before == version.content) {
-                    val ok = session.revertChange(path)
-                    if (ok) {
-                        // Keep the version list honest: the revert itself is journaled
-                        // as a user edit (before = pre-revert content), so restores
-                        // show up as their own version instead of vanishing silently.
-                        // (In this branch latest.before != null and equals the version
-                        // content, so restoreContent is always present.)
-                        val restoreContent = version.content
-                        if (restoreContent != null && latest.after != null && latest.after != restoreContent) {
-                            graph.recordUserEdit(projectId, path, latest.after, restoreContent)
-                        }
-                        graph.projects.refreshType(projectId)
-                        return@withContext true to null
-                    }
-                }
-                // 2) General path: journaled write-back (editor save mechanism).
                 val content = version.content
                     ?: return@withContext false to "This version has no content to restore (file was deleted or not created yet)."
                 try {
@@ -1613,7 +1499,7 @@ class ChatViewModel(
 }
 
 /**
- * v4.4.4 (smoothness): visibility-relevant slice of [ChatSession.UiState].
+ * v4.4.4 (smoothness): visibility-relevant slice of [AgentUiState].
  * Data class so distinctUntilChanged() suppresses the 80ms stream ticks.
  */
 data class StreamUi(

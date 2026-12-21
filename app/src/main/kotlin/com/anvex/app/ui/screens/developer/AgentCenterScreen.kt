@@ -261,14 +261,10 @@ fun AgentCenterScreen(nav: NavController? = null) {
                         task = task,
                         projectName = projects.firstOrNull { it.id == task.projectId }?.name,
                         onApprove = {
-                            scope.launch {
-                                notice = if (graph.agentTaskBridge.approveWaitingTask(task.id)) "$approvedPrefix #${task.id}." else "$noApprovalPrefix #${task.id}."
-                            }
+                            notice = "$noApprovalPrefix #${task.id}."
                         },
                         onResume = {
-                            scope.launch {
-                                notice = if (graph.agentTaskBridge.resumeAfterApproval(task.id)) "$taskWord #${task.id} $resumedSuffix" else "$taskWord #${task.id} $cannotResumeSuffix"
-                            }
+                            notice = "$taskWord #${task.id} $cannotResumeSuffix"
                         },
                         onPause = {
                             scope.launch { graph.reliability.pauseTask(task.id) }

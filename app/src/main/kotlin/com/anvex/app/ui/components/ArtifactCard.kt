@@ -36,7 +36,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.anvex.core.android.session.ChatSession
+import com.anvex.core.android.session.AgentActionUi
+import com.anvex.core.android.session.AgentArtifactUi
 import com.anvex.core.model.ActionStatus
 import com.anvex.app.i18n.tr
 
@@ -70,7 +71,7 @@ data class RestoreOutcome(val ok: Boolean, val detail: String? = null)
  */
 @Composable
 fun ArtifactCard(
-    artifact: ChatSession.ArtifactUi,
+    artifact: AgentArtifactUi,
     versionsFor: (String) -> List<FileVersion> = { emptyList() },
     onShowVersion: (path: String, versionIndex: Int) -> Unit = { _, _ -> },
 ) {
@@ -92,7 +93,7 @@ fun ArtifactCard(
             artifact.actions.forEach { action ->
                 ActionRow(action)
                 val path = action.filePath
-                if (action.type == "file" && path != null) {
+                if (action.type in setOf("file", "write", "edit", "read") && path != null) {
                     VersionChipRow(path = path, versionsFor = versionsFor, onShowVersion = onShowVersion)
                 }
             }
@@ -270,7 +271,7 @@ fun VersionSheet(
 }
 
 @Composable
-fun ActionRow(action: ChatSession.ActionUi) {
+fun ActionRow(action: AgentActionUi) {
     Row(
         verticalAlignment = Alignment.Top,
         modifier = Modifier.fillMaxWidth(),
@@ -301,7 +302,7 @@ fun ActionRow(action: ChatSession.ActionUi) {
             val filePath = action.filePath
             val command = action.command
             when {
-                action.type == "file" && filePath != null -> {
+                action.type in setOf("file", "write", "edit", "read") && filePath != null -> {
                     Text(
                         filePath,
                         fontFamily = FontFamily.Monospace,
