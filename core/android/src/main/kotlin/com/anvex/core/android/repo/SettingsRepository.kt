@@ -98,8 +98,8 @@ data class AppSettings(
     val nodeBackend: NodeBackend = NodeBackend.IN_APP,
     /** v4.4: allow forwarding commands to Termux through RUN_COMMAND (opt-in). */
     val termuxBridgeEnabled: Boolean = false,
-    /** v4.9: agent engine selection (native harness vs Pi, experimental). */
-    val agentEngine: AgentEngine = AgentEngine.NATIVE,
+    /** v4.9: agent engine selection (Pi is the default engine). */
+    val agentEngine: AgentEngine = AgentEngine.PI,
     /** v4.14 (Atelier): the selected accent for the Atelier theme. */
     val atelierAccent: AtelierAccent = AtelierAccent.ORANGE,
     /** Review A8: the on-launch update check can be turned off; the
@@ -200,7 +200,7 @@ class SettingsRepository(private val context: Context) {
             webToolsEnabled = p[Keys.WEB_TOOLS] ?: true,
             nodeBackend = p[Keys.NODE_BACKEND]?.let { runCatching { NodeBackend.valueOf(it) }.getOrNull() } ?: NodeBackend.IN_APP,
             termuxBridgeEnabled = p[Keys.TERMUX_BRIDGE] ?: false,
-            agentEngine = p[Keys.AGENT_ENGINE]?.let { runCatching { AgentEngine.valueOf(it) }.getOrNull() } ?: AgentEngine.NATIVE,
+            agentEngine = p[Keys.AGENT_ENGINE]?.let { runCatching { AgentEngine.valueOf(it) }.getOrNull() } ?: AgentEngine.PI,
             atelierAccent = p[Keys.ATELIER_ACCENT]?.let { runCatching { AtelierAccent.valueOf(it) }.getOrNull() } ?: AtelierAccent.ORANGE,
             autoUpdateCheck = p[Keys.AUTO_UPDATE_CHECK] ?: true,
             autoBackupEnabled = p[Keys.AUTO_BACKUP] ?: true,

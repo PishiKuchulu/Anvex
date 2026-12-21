@@ -208,7 +208,7 @@ class ProvidersViewModel : ViewModel() {
                     modelTestingId.value = id
                     val ok = runCatching {
                         val runtime = buildRuntime(ui.copy(model = id)) ?: return@runCatching false
-                        ProviderClientFactory.create(runtime).validateConnection().ok
+                        ProviderClientFactory.create(runtime).testModel().ok
                     }.getOrDefault(false)
                     modelTestResults.value = modelTestResults.value + (id to ok)
                     modelTestProgress.value = index + 1 to ids.size
@@ -328,14 +328,13 @@ class ProvidersViewModel : ViewModel() {
     private suspend fun resolveApiKey(ui: EditUi): String? {
         if (ui.apiKey.isNotBlank()) return ui.apiKey.trim()
         if (ui.isNew) return ""
-        val encoded = graph.providers.get(ui.id)?.apiKeyEnc ?: return ""
-        if (encoded.isBlank()) return ""
-        return runCatching {
-            com.anvex.core.android.KeystoreCrypto.decrypt(encoded)
-        }.getOrElse {
+        val runtime = graph.providers.runtimeConfig(ui.id)
+        if (runtime != null) return runtime.apiKey
+        if (graph.providers.hasCredentialDecryptionFailure(ui.id)) {
             credentialWarning.value = "Stored API key cannot be decrypted on this installation. Enter it again."
-            null
+            return null
         }
+        return ""
     }
 
     private fun parseHeaders(text: String): Map<String, String> {

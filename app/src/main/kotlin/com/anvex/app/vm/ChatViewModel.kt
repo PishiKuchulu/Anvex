@@ -140,16 +140,17 @@ class ChatViewModel(
     // route to PiChatBridge and the streaming UI is driven by _piUi
     // (same UiState shape, so the screen needs no engine awareness).
     private val _piUi = MutableStateFlow(ChatSession.UiState())
+    private var piFilesRevision = 0
     val engineIsPi: StateFlow<Boolean> = graph.settings.settings
         .map { it.agentEngine == AgentEngine.PI }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), true)
 
     val sessionState: StateFlow<ChatSession.UiState> =
         combine(nativeSessionState, _piUi, engineIsPi) { native, pi, isPi -> if (isPi) pi else native }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ChatSession.UiState())
 
     @Volatile
-    private var piActive = false
+    private var piActive = true
 
     init {
         viewModelScope.launch { engineIsPi.collect { piActive = it } }
@@ -592,7 +593,7 @@ class ChatViewModel(
                         name, mime, Base64.encodeToString(bytes, Base64.NO_WRAP), null, true
                     )
                 }
-                mime.startsWith("text/") || isTextExtension(name) -> {
+                mime.startsWith("text/") || isTextExtension(name) || looksLikeUtf8Text(bytes) -> {
                     val text = bytes.toString(Charsets.UTF_8)
                     val body = buildString {
                         append(text.take(MAX_TEXT_CHARS))
@@ -775,9 +776,34 @@ class ChatViewModel(
         }
     }
 
-    private fun isTextExtension(name: String): Boolean = when (name.substringAfterLast('.', "").lowercase()) {
-        "txt", "md", "markdown", "json", "xml", "csv", "html", "htm", "css", "js", "mjs", "cjs", "ts", "tsx", "jsx", "kt", "java", "py", "rb", "go", "rs", "yaml", "yml", "toml", "gradle", "kts" -> true
-        else -> false
+    private fun isTextExtension(name: String): Boolean {
+        val baseName = name.substringAfterLast('/').substringAfterLast('\\')
+        if (baseName in EXACT_TEXT_FILENAMES) return true
+        val ext = baseName.substringAfterLast('.', "").lowercase()
+        return ext in TEXT_EXTENSIONS
+    }
+
+    private fun looksLikeUtf8Text(bytes: ByteArray): Boolean {
+        if (bytes.isEmpty()) return false
+        val sampleLen = minOf(bytes.size, 8_192)
+        for (i in 0 until sampleLen) {
+            if (bytes[i] == 0.toByte()) return false
+        }
+        val decoded = try {
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                .decode(java.nio.ByteBuffer.wrap(bytes, 0, sampleLen))
+        } catch (_: Exception) {
+            return false
+        }
+        if (decoded.isEmpty()) return false
+        var printable = 0
+        for (i in 0 until decoded.length) {
+            val c = decoded[i]
+            if (c.isWhitespace() || !c.isISOControl()) printable++
+        }
+        return printable * 100 >= decoded.length * 85
     }
 
     companion object {
@@ -789,6 +815,18 @@ class ChatViewModel(
         private const val MAX_TOTAL_ATTACHMENT_BYTES = 20L * 1024 * 1024
         private const val MAX_TEXT_CHARS = 1_000_000
         private const val MAX_ATTACHMENT_CONTEXT_CHARS = 120_000
+        private val EXACT_TEXT_FILENAMES = setOf("Makefile", "Dockerfile", "README", "LICENSE")
+        private val TEXT_EXTENSIONS = setOf(
+            "txt", "md", "markdown", "json", "xml", "csv", "html", "htm", "css",
+            "js", "mjs", "cjs", "ts", "tsx", "jsx", "kt", "java", "py", "rb",
+            "go", "rs", "yaml", "yml", "toml", "gradle", "kts",
+            "c", "h", "cpp", "hpp", "cc", "cxx", "cs", "php", "swift", "dart",
+            "sh", "bash", "zsh", "bat", "ps1", "sql", "log", "ini", "cfg", "conf",
+            "scss", "sass", "less", "vue", "svelte", "graphql", "gql", "proto",
+            "r", "lua", "pl", "ex", "exs", "erl", "clj", "scala", "groovy",
+            "tf", "hcl", "srt", "vtt", "ass", "svg", "properties",
+            "dockerfile", "makefile", "cmake", "gitignore", "editorconfig", "env",
+        )
     }
 
     fun cancel() {
@@ -831,7 +869,8 @@ class ChatViewModel(
                 return@launch
             }
             val runtime = graph.providers.runtimeConfig(provider.id)
-            val mapped = runtime?.let { PiProviderMapping.forRuntime(it) }
+            val currentThinking = thinkingLevel.value
+            val mapped = runtime?.let { PiProviderMapping.forRuntime(it, currentThinking) }
             if (runtime == null || mapped == null) {
                 _piUi.value = ChatSession.UiState(
                     error = AiError(AiError.Kind.UNKNOWN, "This provider is not supported by the Pi engine yet."),
@@ -885,15 +924,34 @@ class ChatViewModel(
                 )
                 return@launch
             }
-            val attachNote = if (prepared.metadata.isEmpty()) {
-                ""
-            } else {
-                "\n\n[Files attached to this message were saved in the workspace: " +
-                    prepared.metadata.joinToString(", ") { m ->
-                        if (m.workspacePath.isNotBlank()) "${m.name} (at ${m.workspacePath})" else m.name
-                    } + "]"
+            val piImages = prepared.payloads
+                .filter { it.isImage && !it.base64.isNullOrBlank() }
+                .map { PiEngine.ImageAttachment(data = it.base64!!, mimeType = it.mimeType) }
+            val attachNote = buildString {
+                val textPayloads = prepared.payloads.filter { !it.isImage && !it.text.isNullOrBlank() }
+                var budget = 80_000
+                for (p in textPayloads) {
+                    if (budget <= 0) break
+                    val full = p.text!!
+                    val chunk = full.take(minOf(40_000, budget))
+                    append("\n\n[Attachment: ").append(p.name).append("]\n").append(chunk)
+                    if (full.length > chunk.length) {
+                        append("\n…[inline excerpt truncated; read the full file from the workspace path below]")
+                    }
+                    budget -= chunk.length
+                }
+                if (prepared.metadata.isNotEmpty()) {
+                    append("\n\n[Files attached to this message were saved in the workspace: ")
+                    append(
+                        prepared.metadata.joinToString(", ") { m ->
+                            if (m.workspacePath.isNotBlank()) "${m.name} (at ${m.workspacePath})" else m.name
+                        },
+                    )
+                    append("]")
+                }
             }
-            _piUi.value = ChatSession.UiState(streaming = true, statusLine = "Pi is starting…")
+            val appendSystemPrompt = buildPiAppendSystemPrompt()
+            _piUi.value = ChatSession.UiState(streaming = true, statusLine = "Pi is starting…", filesRevision = piFilesRevision)
             // P-17: the bridge fires a snapshot per engine event, each a
             // full copy of the stream text; publishing every one recomposed
             // the chat at event rate. Snapshots are conflated through a
@@ -905,7 +963,10 @@ class ChatViewModel(
                         _piUi.value = ChatSession.UiState(
                             streaming = true,
                             streamText = snap.streamText,
+                            streamReasoning = snap.streamReasoning,
+                            artifacts = piToolActionsToArtifacts(snap.toolActions),
                             statusLine = snap.statusLine,
+                            filesRevision = piFilesRevision,
                         )
                         delay(PI_SNAPSHOT_INTERVAL_MS)
                     }
@@ -918,9 +979,11 @@ class ChatViewModel(
                     prompt = text + attachNote,
                     providerName = mapped.providerName,
                     modelId = mapped.modelId,
-                    thinkingLevel = thinkingLevel.value,
+                    thinkingLevel = currentThinking,
                     apiKey = runtime.apiKey,
                     modelsJson = mapped.modelsJson,
+                    images = piImages,
+                    appendSystemPrompt = appendSystemPrompt,
                     approvalPrompt = PiEngine.ApprovalPrompt { ask ->
                         val deferred = CompletableDeferred<Boolean>()
                         pendingPiDeferred = deferred
@@ -940,6 +1003,9 @@ class ChatViewModel(
                             "${report.unchanged} unchanged, ${report.skipped} skipped."
                     } else null
                 } else null
+                val toolSummary = piToolActionsToSummary(outcome.toolActions)
+                val pricedUsage = pricePiUsage(outcome.usage, provider)
+                val reasoningText = outcome.reasoning.takeIf { it.isNotBlank() }?.take(20_000)
                 if (outcome.success) {
                     val finalContent = buildString {
                         append(outcome.finalText)
@@ -948,7 +1014,7 @@ class ChatViewModel(
                             append("[").append(syncNote).append("]")
                         }
                     }
-                    if (finalContent.isNotBlank()) {
+                    if (finalContent.isNotBlank() || toolSummary != null) {
                         graph.chat.upsert(
                             ChatMessage(
                                 id = UUID.randomUUID().toString(),
@@ -957,13 +1023,24 @@ class ChatViewModel(
                                 content = finalContent,
                                 model = mapped.modelId,
                                 providerId = provider.id,
+                                usage = pricedUsage,
+                                artifact = toolSummary,
+                                thinkingLevel = currentThinking.name,
+                                reasoning = reasoningText,
                             ),
                         )
                     }
-                    _piUi.value = ChatSession.UiState()
+                    piFilesRevision++
+                    _piUi.value = ChatSession.UiState(
+                        filesRevision = piFilesRevision,
+                        completedArtifact = toolSummary,
+                    )
+                    runCatching { graph.projects.refreshType(projectId) }
                 } else {
                     val errText = outcome.error ?: "Pi run failed."
-                    if (outcome.finalText.isNotBlank()) {
+                    piFilesRevision++
+                    runCatching { graph.projects.refreshType(projectId) }
+                    if (outcome.finalText.isNotBlank() || toolSummary != null) {
                         // v4.10.5 follow-up: a failed turn used to swallow
                         // everything Pi had already done — the user saw only
                         // "Connection error" while edits had already synced
@@ -977,16 +1054,23 @@ class ChatViewModel(
                                 content = outcome.finalText + "\n\n[Pi stopped early: $errText${syncNote?.let { " $it" } ?: ""}]",
                                 model = mapped.modelId,
                                 providerId = provider.id,
+                                usage = pricedUsage,
+                                artifact = toolSummary,
+                                thinkingLevel = currentThinking.name,
+                                reasoning = reasoningText,
                             ),
                         )
                         _piUi.value = ChatSession.UiState(
                             error = AiError(AiError.Kind.UNKNOWN, errText),
                             engineError = outcome.error,
+                            filesRevision = piFilesRevision,
+                            completedArtifact = toolSummary,
                         )
                     } else {
                         _piUi.value = ChatSession.UiState(
                             error = AiError(AiError.Kind.UNKNOWN, errText + (syncNote?.let { " [$it]" } ?: "")),
                             engineError = outcome.error,
+                            filesRevision = piFilesRevision,
                         )
                     }
                 }
@@ -1022,11 +1106,92 @@ class ChatViewModel(
                 pendingPiDeferred = null
                 _pendingPiApproval.value = null
                 if (_piUi.value.streaming) {
-                    _piUi.value = _piUi.value.copy(streaming = false, streamText = "", statusLine = null)
+                    _piUi.value = _piUi.value.copy(streaming = false, streamText = "", streamReasoning = "", statusLine = null)
                 }
             }
         }
         return true
+    }
+
+    private suspend fun buildPiAppendSystemPrompt(): String = buildString {
+        append("Reply in the language of the user's latest message (Persian in, Persian out). Keep code, identifiers, and file names in English.")
+        val appSettings = runCatching { graph.settings.settings.first() }.getOrNull()
+        if (appSettings?.memoryEnabled == true) {
+            val memBlock = runCatching { graph.memory.promptBlock() }.getOrDefault("")
+            if (memBlock.isNotBlank()) {
+                append("\n\n<user_memory>\n").append(memBlock).append("\n</user_memory>")
+            }
+        }
+        val customInstr = appSettings?.customInstructions.orEmpty()
+        if (customInstr.isNotBlank()) {
+            append("\n\n<user_instructions>\n").append(customInstr.trim().take(4_000)).append("\n</user_instructions>")
+        }
+        val projectCtx = runCatching {
+            val pfs = graph.projects.fileSystemForAsync(projectId)
+            ProjectKnowledge.contextBlock(pfs, ProjectKnowledge.instructions(graph.context, projectId))
+        }.getOrDefault("")
+        if (projectCtx.isNotBlank()) {
+            append("\n\n").append(projectCtx)
+        }
+        val skillBlock = runCatching { graph.reliability.observePlugins().first() }
+            .getOrDefault(emptyList())
+            .mapNotNull { p -> p.skillInstructions?.takeIf { it.isNotBlank() && p.enabled }?.let { "Skill ${p.name}:\n${it.take(6_000)}" } }
+            .joinToString("\n\n")
+        if (skillBlock.isNotBlank()) {
+            append("\n\n<skills>\n").append(skillBlock.take(8_000)).append("\n</skills>")
+        }
+    }
+
+    private fun piToolActionsToArtifacts(
+        tools: List<com.anvex.core.android.runtime.pi.PiTranscriptReducer.ToolCallUi>,
+    ): List<ChatSession.ArtifactUi> =
+        if (tools.isEmpty()) emptyList()
+        else listOf(
+            ChatSession.ArtifactUi(
+                id = "pi-tools",
+                title = "Agent actions",
+                actions = tools.map { t ->
+                    val isFileTool = t.toolName in setOf("read", "write", "edit", "ls")
+                    ChatSession.ActionUi(
+                        actionId = t.id,
+                        type = t.toolName,
+                        filePath = t.target?.takeIf { isFileTool },
+                        command = t.target?.takeIf { !isFileTool },
+                        status = t.status,
+                    )
+                },
+            ),
+        )
+
+    private fun piToolActionsToSummary(
+        tools: List<com.anvex.core.android.runtime.pi.PiTranscriptReducer.ToolCallUi>,
+    ): com.anvex.core.model.ArtifactSummary? =
+        if (tools.isEmpty()) null
+        else com.anvex.core.model.ArtifactSummary(
+            id = "pi-tools",
+            title = "Agent actions",
+            actions = tools.map { t ->
+                val isFileTool = t.toolName in setOf("read", "write", "edit", "ls")
+                com.anvex.core.model.ActionRecord(
+                    actionId = t.id,
+                    type = t.toolName,
+                    filePath = t.target?.takeIf { isFileTool },
+                    command = t.target?.takeIf { !isFileTool },
+                    status = t.status.name,
+                )
+            },
+        )
+
+    private fun pricePiUsage(
+        usage: com.anvex.core.model.Usage?,
+        provider: ProviderConfig,
+    ): com.anvex.core.model.Usage? = usage?.let { u ->
+        val inputPrice = provider.inputPricePerMillion
+        val outputPrice = provider.outputPricePerMillion
+        if (inputPrice == null && outputPrice == null) u
+        else u.copy(
+            costUsd = (u.promptTokens * (inputPrice ?: 0.0) + u.completionTokens * (outputPrice ?: 0.0)) / 1_000_000.0,
+        )
     }
 
     fun retryLast() {

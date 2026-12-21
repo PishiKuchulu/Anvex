@@ -98,4 +98,5 @@ class FallbackProviderClient(
     }
 
     override suspend fun validateConnection(): ValidationResult = clients.first().validateConnection()
+    override suspend fun testModel(): ValidationResult = clients.first().testModel()
 }

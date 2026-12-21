@@ -16,6 +16,7 @@ interface ProviderClient {
     fun streamChat(request: ChatRequest): Flow<StreamEvent>
     suspend fun listModels(): List<ModelInfo>
     suspend fun validateConnection(): ValidationResult
+    suspend fun testModel(): ValidationResult = validateConnection()
 }
 
 object ProviderClientFactory {

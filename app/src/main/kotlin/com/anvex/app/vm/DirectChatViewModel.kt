@@ -71,6 +71,18 @@ class DirectChatViewModel : ViewModel() {
         private const val MAX_ATTACHMENT_CONTEXT_CHARS = 120_000
         private const val MAX_PDF_PAGES = 6
         private const val MAX_PDF_PAGE_WIDTH_PX = 1200
+        private val EXACT_TEXT_FILENAMES = setOf("Makefile", "Dockerfile", "README", "LICENSE")
+        private val TEXT_EXTENSIONS = setOf(
+            "txt", "md", "markdown", "json", "xml", "csv", "html", "htm", "css",
+            "js", "mjs", "cjs", "ts", "tsx", "jsx", "kt", "java", "py", "rb",
+            "go", "rs", "yaml", "yml", "toml", "gradle", "kts",
+            "c", "h", "cpp", "hpp", "cc", "cxx", "cs", "php", "swift", "dart",
+            "sh", "bash", "zsh", "bat", "ps1", "sql", "log", "ini", "cfg", "conf",
+            "scss", "sass", "less", "vue", "svelte", "graphql", "gql", "proto",
+            "r", "lua", "pl", "ex", "exs", "erl", "clj", "scala", "groovy",
+            "tf", "hcl", "srt", "vtt", "ass", "svg", "properties",
+            "dockerfile", "makefile", "cmake", "gitignore", "editorconfig", "env",
+        )
 
         fun newId(): String = PREFIX + UUID.randomUUID().toString()
     }
@@ -713,7 +725,7 @@ class DirectChatViewModel : ViewModel() {
                     payloads += com.anvex.core.ai.ChatAttachment(
                         name, mime, Base64.encodeToString(bytes, Base64.NO_WRAP), null, true)
                 }
-                mime.startsWith("text/") || isTextExtension(name) -> {
+                mime.startsWith("text/") || isTextExtension(name) || looksLikeUtf8Text(bytes) -> {
                     val text = bytes.toString(Charsets.UTF_8)
                     payloads += com.anvex.core.ai.ChatAttachment(
                         name, mime, text = text.take(MAX_TEXT_CHARS), isImage = false)
@@ -784,11 +796,34 @@ class DirectChatViewModel : ViewModel() {
         return cleaned.take(120).ifBlank { "attachment.bin" }
     }
 
-    private fun isTextExtension(name: String): Boolean = when (name.substringAfterLast('.', "").lowercase()) {
-        "txt", "md", "markdown", "json", "xml", "csv", "html", "htm", "css", "js", "mjs", "cjs",
-        "ts", "tsx", "jsx", "kt", "java", "py", "rb", "go", "rs", "yaml", "yml", "toml",
-        "gradle", "kts", "properties", "log", "srt", "vtt", "ass" -> true
-        else -> false
+    private fun isTextExtension(name: String): Boolean {
+        val baseName = name.substringAfterLast('/').substringAfterLast('\\')
+        if (baseName in EXACT_TEXT_FILENAMES) return true
+        val ext = baseName.substringAfterLast('.', "").lowercase()
+        return ext in TEXT_EXTENSIONS
+    }
+
+    private fun looksLikeUtf8Text(bytes: ByteArray): Boolean {
+        if (bytes.isEmpty()) return false
+        val sampleLen = minOf(bytes.size, 8_192)
+        for (i in 0 until sampleLen) {
+            if (bytes[i] == 0.toByte()) return false
+        }
+        val decoded = try {
+            Charsets.UTF_8.newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                .decode(java.nio.ByteBuffer.wrap(bytes, 0, sampleLen))
+        } catch (_: Exception) {
+            return false
+        }
+        if (decoded.isEmpty()) return false
+        var printable = 0
+        for (i in 0 until decoded.length) {
+            val c = decoded[i]
+            if (c.isWhitespace() || !c.isISOControl()) printable++
+        }
+        return printable * 100 >= decoded.length * 85
     }
 
     private fun isZip(name: String, mime: String): Boolean =

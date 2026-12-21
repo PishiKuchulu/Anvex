@@ -70,7 +70,7 @@ class AgentToolExecutor(
         // they are user-supplied review sources, not app metadata. Secret
         // files inside an extracted tree stay refused.
         if (com.anvex.core.engine.SensitivePaths.isSensitive(path) &&
-            !com.anvex.core.engine.SensitivePaths.isReadableExtractedAttachment(path)
+            !com.anvex.core.engine.SensitivePaths.isReadableAttachment(path)
         ) {
             return ToolResult(false, "Refused: '$path' is a protected file (secrets/app metadata are never exposed to tools).")
         }
@@ -109,7 +109,7 @@ class AgentToolExecutor(
         // attachments, which the read tool deliberately serves.
         val visibleSized = allSized.filter { (path, _) ->
             !com.anvex.core.engine.SensitivePaths.isSensitive(path) ||
-                com.anvex.core.engine.SensitivePaths.isReadableExtractedAttachment(path)
+                com.anvex.core.engine.SensitivePaths.isReadableAttachment(path)
         }
         val visible = visibleSized.map { it.first }
         val sizeOf = visibleSized.toMap()

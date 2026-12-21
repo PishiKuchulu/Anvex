@@ -89,7 +89,7 @@ object PiToolMapping {
             "grep" -> pathDenied(input.optString("path"), projectRoot, sensitiveDenied = true)
             "find" -> {
                 val pattern = input.optString("pattern")
-                pattern.isNotBlank() && ((SensitivePaths.isSensitive(pattern) && !SensitivePaths.isReadableExtractedAttachment(pattern)) || pathDenied(pattern, projectRoot, sensitiveDenied = false))
+                pattern.isNotBlank() && ((SensitivePaths.isSensitive(pattern) && !SensitivePaths.isReadableAttachment(pattern)) || pathDenied(pattern, projectRoot, sensitiveDenied = false))
             }
             "write", "edit" -> protectedPath(input.optString("path")) ||
                 pathDenied(input.optString("path"), projectRoot, sensitiveDenied = false)
@@ -117,9 +117,10 @@ object PiToolMapping {
     /** True when [path] must not be touched: blank is not denied (Pi fails itself), otherwise sensitive or escaping. */
     private fun pathDenied(path: String, projectRoot: File?, sensitiveDenied: Boolean): Boolean {
         if (path.isBlank()) return false
-        // v4.10.5 follow-up: extracted zip attachments are readable review
-        // sources (unless themselves secret files) — see SensitivePaths.
-        if (sensitiveDenied && SensitivePaths.isSensitive(path) && !SensitivePaths.isReadableExtractedAttachment(path)) return true
+        // v4.10.5 follow-up / Pi attachment fix: user attachments under
+        // .anvex/attachments/ are readable sources (unless themselves secret
+        // files) — see SensitivePaths.isReadableAttachment.
+        if (sensitiveDenied && SensitivePaths.isSensitive(path) && !SensitivePaths.isReadableAttachment(path)) return true
         if (path.startsWith("/") || path.matches(Regex("^[A-Za-z]:.*"))) {
             val root = projectRoot?.canonicalFile ?: return true
             val target = runCatching { File(path).canonicalFile }.getOrNull() ?: return true

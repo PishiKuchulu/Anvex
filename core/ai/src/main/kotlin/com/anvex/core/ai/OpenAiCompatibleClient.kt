@@ -53,20 +53,33 @@ class OpenAiCompatibleClient(
                 add(buildJsonObject {
                     put("role", if (turn.role == com.anvex.core.model.MessageRole.USER) "user" else "assistant")
                     if (isLastUser && request.attachments.isNotEmpty()) {
-                        put("content", buildJsonArray {
-                            add(buildJsonObject { put("type", "text"); put("text", turn.content) })
-                            request.attachments.forEach { a ->
-                                when {
-                                    a.isImage && a.base64 != null -> add(buildJsonObject {
-                                        put("type", "image_url")
-                                        put("image_url", buildJsonObject { put("url", "data:${a.mimeType};base64,${a.base64}") })
-                                    })
-                                    !a.text.isNullOrBlank() -> add(buildJsonObject {
-                                        put("type", "text"); put("text", "\n[Attachment: ${a.name}]\n${a.text}")
-                                    })
+                        val hasImage = request.attachments.any { it.isImage && it.base64 != null }
+                        if (hasImage) {
+                            put("content", buildJsonArray {
+                                add(buildJsonObject { put("type", "text"); put("text", turn.content) })
+                                request.attachments.forEach { a ->
+                                    when {
+                                        a.isImage && a.base64 != null -> add(buildJsonObject {
+                                            put("type", "image_url")
+                                            put("image_url", buildJsonObject { put("url", "data:${a.mimeType};base64,${a.base64}") })
+                                        })
+                                        !a.text.isNullOrBlank() -> add(buildJsonObject {
+                                            put("type", "text"); put("text", "\n[Attachment: ${a.name}]\n${a.text}")
+                                        })
+                                    }
+                                }
+                            })
+                        } else {
+                            val combined = buildString {
+                                append(turn.content)
+                                request.attachments.forEach { a ->
+                                    if (!a.text.isNullOrBlank()) {
+                                        append("\n[Attachment: ").append(a.name).append("]\n").append(a.text)
+                                    }
                                 }
                             }
-                        })
+                            put("content", combined)
+                        }
                     } else put("content", turn.content)
                 })
             }
@@ -78,13 +91,14 @@ class OpenAiCompatibleClient(
         // a provider with no reasoning parameter still chats instead of
         // failing. A failure after tokens started streaming is never
         // retried (it would duplicate tokens).
-        var outcome = runAttempt(request, messages, effort, sendEffort = true, sendUsageOptions = true)
+        val sendEffort = request.thinkingLevel != com.anvex.core.model.ThinkingLevel.NORMAL
+        var outcome = runAttempt(request, messages, effort, sendEffort = sendEffort, sendUsageOptions = true)
         // M-16: the old code retried EVERY pre-token 400 without effort —
         // a bad model or an over-long context burned a second attempt and
-        // replaced the real error. Retry only when the 400 plausibly rejects
+        // replaced the real error. Retry only when the 400/422 plausibly rejects
         // a request parameter (reasoning_effort / stream_options / unknown
         // parameter); a blank message is retried because its cause is unknown.
-        if (outcome.failure?.httpStatus == 400 && outcome.tokenCount == 0 &&
+        if (outcome.failure?.httpStatus in setOf(400, 422) && outcome.tokenCount == 0 &&
             isParameterRejection(outcome.failure?.message)
         ) {
             outcome = runAttempt(request, messages, effort, sendEffort = false, sendUsageOptions = false)
@@ -133,7 +147,10 @@ class OpenAiCompatibleClient(
         if (m.contains("api key") || m.contains("authentication") || m.contains("unauthorized")) return false
         return m.contains("reasoning") || m.contains("stream_options") || m.contains("unsupported") ||
             m.contains("unknown parameter") || m.contains("invalid parameter") ||
-            m.contains("additional properties")
+            m.contains("additional properties") || m.contains("unrecognized") ||
+            m.contains("extra inputs") || m.contains("not supported") ||
+            m.contains("not allowed") || m.contains("unexpected") ||
+            m.contains("thinking") || m.contains("effort")
     }
 
     private suspend fun kotlinx.coroutines.flow.FlowCollector<StreamEvent>.runAttempt(
@@ -241,6 +258,8 @@ class OpenAiCompatibleClient(
             ValidationResult(false, System.currentTimeMillis() - t0, "Network error: ${e.message ?: "unreachable"}")
         }
     }
+
+    override suspend fun testModel(): ValidationResult = validateViaMinimalChat()
 
     private suspend fun validateViaMinimalChat(): ValidationResult {
         val t0 = System.currentTimeMillis()

@@ -54,6 +54,9 @@ class PiEngine(
         suspend fun ask(ask: PiToolMapping.ApprovalAsk): Boolean
     }
 
+    /** Inline image attachment forwarded via Pi's RPC `prompt.images` field. */
+    data class ImageAttachment(val data: String, val mimeType: String)
+
     data class RunConfig(
         val providerName: String? = null,
         val modelId: String? = null,
@@ -63,6 +66,12 @@ class PiEngine(
         val modelsJson: JSONObject? = null,
         /** Resume a previous Pi session file (from an earlier run's result). */
         val sessionFile: String? = null,
+        /** Replace Pi's default system prompt (`--system-prompt`). */
+        val systemPrompt: String? = null,
+        /** Append to Pi's default system prompt (`--append-system-prompt`). */
+        val appendSystemPrompt: String? = null,
+        /** Disable Pi tools (`--no-tools`), e.g. for pure direct chat. */
+        val noTools: Boolean = false,
         /** Extra Pi extensions to load (after the gateway). Absolute paths. */
         val extraExtensions: List<String> = emptyList(),
         /**
@@ -90,6 +99,7 @@ class PiEngine(
         config: RunConfig,
         prompt: String,
         approvalPrompt: ApprovalPrompt,
+        images: List<ImageAttachment> = emptyList(),
         onEvent: (JSONObject) -> Unit = {},
     ): RunResult = coroutineScope {
         val runtimeDir = PiRuntime.ensureInstalled(context)
@@ -191,6 +201,9 @@ class PiEngine(
             if (config.modelId != null) configJson.put("modelId", config.modelId)
             if (config.thinkingLevel != null) configJson.put("thinkingLevel", config.thinkingLevel)
             if (config.sessionFile != null) configJson.put("sessionFile", config.sessionFile)
+            if (!config.systemPrompt.isNullOrBlank()) configJson.put("systemPrompt", config.systemPrompt)
+            if (!config.appendSystemPrompt.isNullOrBlank()) configJson.put("appendSystemPrompt", config.appendSystemPrompt)
+            if (config.noTools) configJson.put("noTools", true)
             // SEC-002 (forensic audit, 2026-11-07): the agent dir is
             // ALWAYS set explicitly — app-private, per project — so the
             // driver's in-project fallback can never apply in production.
@@ -260,10 +273,20 @@ class PiEngine(
                 readerJob.cancel()
                 return@coroutineScope fail(runJob, "Pi did not answer get_state.")
             }
-            val promptResp = command(
-                "anvex-prompt",
-                JSONObject().put("type", "prompt").put("message", prompt),
-            )
+            val promptPayload = JSONObject().put("type", "prompt").put("message", prompt)
+            if (images.isNotEmpty()) {
+                val imgArr = org.json.JSONArray()
+                for (img in images) {
+                    imgArr.put(
+                        JSONObject()
+                            .put("type", "image")
+                            .put("data", img.data)
+                            .put("mimeType", img.mimeType),
+                    )
+                }
+                promptPayload.put("images", imgArr)
+            }
+            val promptResp = command("anvex-prompt", promptPayload)
             if (promptResp == null || !promptResp.optBoolean("success")) {
                 readerJob.cancel()
                 return@coroutineScope fail(runJob, "Pi rejected the prompt: ${promptResp?.optString("error") ?: "no response"}")

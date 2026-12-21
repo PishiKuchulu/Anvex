@@ -235,6 +235,8 @@ class AnthropicClient(
         }
     }
 
+    override suspend fun testModel(): ValidationResult = validateViaMinimalChat()
+
     private suspend fun validateViaMinimalChat(): ValidationResult {
         val t0 = System.currentTimeMillis()
         return try {

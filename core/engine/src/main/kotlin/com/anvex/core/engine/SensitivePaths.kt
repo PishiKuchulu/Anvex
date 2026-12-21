@@ -101,6 +101,17 @@ object SensitivePaths {
      * must still apply [isSecretFile] on top (see
      * [isReadableExtractedAttachment]).
      */
+    fun isAttachment(path: String): Boolean {
+        val parts = path.replace('\\', '/').split('/').filter { it.isNotEmpty() }
+        val idx = parts.indexOf("attachments")
+        if (idx <= 0 || parts[idx - 1] != ".anvex") return false
+        return parts.size > idx + 1
+    }
+
+    /** True when a path is inside `.anvex/attachments/` AND not a secret file. */
+    fun isReadableAttachment(path: String): Boolean =
+        isAttachment(path) && !isSecretFile(path)
+
     fun isExtractedAttachment(path: String): Boolean {
         val parts = path.replace('\\', '/').split('/').filter { it.isNotEmpty() }
         val idx = parts.indexOf("attachments")
@@ -136,7 +147,7 @@ object SensitivePaths {
             if (token.isEmpty()) continue
             for (piece in token.split('=', '@')) {
                 val p = canonicalToken(piece)
-                if (p.isNotEmpty() && isSensitive(p) && !isReadableExtractedAttachment(p)) return true
+                if (p.isNotEmpty() && isSensitive(p) && !isReadableAttachment(p)) return true
                 if (p.isNotEmpty() && globCouldMatchSecret(p)) return true
             }
         }

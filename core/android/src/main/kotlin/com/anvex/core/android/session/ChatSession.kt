@@ -721,7 +721,7 @@ class ChatSession(
                         // drop it and say so instead of writing half a file
                         // as if it were complete.
                         val truncated = failure != null ||
-                            (roundFinishReason != null && roundFinishReason != "stop")
+                            (roundFinishReason != null && roundFinishReason.lowercase() !in setOf("stop", "end_turn"))
                         if (truncated) {
                             val open = streamParser.takeOpenActionData(roundId, roundText.toString())?.action
                             if (open != null) {
@@ -886,6 +886,7 @@ class ChatSession(
                                 resumed = true
                             }
                         }
+                        if (resumed) continue
                         if (!resumed) {
                             if (salvageIsAppend) {
                                 prose.append(

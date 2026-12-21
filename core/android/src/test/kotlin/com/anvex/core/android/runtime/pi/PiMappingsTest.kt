@@ -121,6 +121,13 @@ class PiMappingsTest {
         // Writing your own .env through the write tool stays allowed:
         // only exfiltration READS are hard-denied, not legitimate edits.
         assertTrue(allowed("write", """{"path":".env","content":"KEY=x"}"""))
+        // Non-zip attachments under .anvex/attachments/ are readable,
+        // while secrets inside attachments and writes to .anvex/ stay denied.
+        assertTrue(allowed("read", """{"path":".anvex/attachments/abcd1234-notes.txt"}"""))
+        assertTrue(allowed("bash", """{"command":"cat .anvex/attachments/abcd1234-notes.txt"}"""))
+        assertTrue(denied("read", """{"path":".anvex/settings.json"}"""))
+        assertTrue(denied("read", """{"path":".anvex/attachments/abcd1234-.env"}"""))
+        assertTrue(denied("write", """{"path":".anvex/attachments/abcd1234-notes.txt","content":"x"}"""))
     }
 
     @Test
@@ -160,9 +167,32 @@ class PiMappingsTest {
     fun `provider families map to pi apis`() {
         assertEquals("openai-completions", PiProviderMapping.apiFor(ProviderKind.DEEPSEEK))
         assertEquals("openai-completions", PiProviderMapping.apiFor(ProviderKind.CUSTOM_OPENAI))
+        assertEquals("openai-completions", PiProviderMapping.apiFor(ProviderKind.OPENCODE_ZEN))
+        assertEquals("openai-completions", PiProviderMapping.apiFor(ProviderKind.OPENCODE_FREE))
         assertEquals("anthropic-messages", PiProviderMapping.apiFor(ProviderKind.ANTHROPIC))
+        assertEquals("anthropic-messages", PiProviderMapping.apiFor(ProviderKind.ZAI_ACCOUNT))
         assertEquals("google-generative-ai", PiProviderMapping.apiFor(ProviderKind.GEMINI))
-        assertNull(PiProviderMapping.apiFor(ProviderKind.ZAI_ACCOUNT))
+        assertNull(PiProviderMapping.apiFor(ProviderKind.OLLAMA))
+    }
+
+    @Test
+    fun `models json supports images, higher default maxTokens, and extraHeaders`() {
+        val runtime = ProviderRuntimeConfig(
+            config = ProviderConfig(
+                id = "p2", name = "Custom", kind = ProviderKind.CUSTOM_OPENAI,
+                baseUrl = "https://example.com/v1", model = "gpt-4o",
+                extraHeaders = mapOf("X-Custom" to "val1"),
+            ),
+            apiKey = "sk-secret",
+        )
+        val mapped = PiProviderMapping.forRuntime(runtime)!!
+        val provider = mapped.modelsJson.getJSONObject("providers").getJSONObject("anvex-p2")
+        assertEquals("val1", provider.getJSONObject("headers").getString("X-Custom"))
+        val model = provider.getJSONArray("models").getJSONObject(0)
+        assertEquals(16_384, model.getInt("maxTokens"))
+        val inputs = model.getJSONArray("input")
+        assertEquals("text", inputs.getString(0))
+        assertEquals("image", inputs.getString(1))
     }
 
     @Test
@@ -186,7 +216,7 @@ class PiMappingsTest {
     @Test
     fun `unsupported provider yields null mapping`() {
         val runtime = ProviderRuntimeConfig(
-            config = ProviderConfig(id = "z", name = "Z", kind = ProviderKind.ZAI_ACCOUNT, model = "glm-4.6"),
+            config = ProviderConfig(id = "z", name = "O", kind = ProviderKind.OLLAMA, model = "llama3"),
             apiKey = "",
         )
         assertNull(PiProviderMapping.forRuntime(runtime))

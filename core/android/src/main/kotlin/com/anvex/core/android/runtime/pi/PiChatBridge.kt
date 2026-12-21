@@ -2,6 +2,7 @@ package com.anvex.core.android.runtime.pi
 
 import android.content.Context
 import com.anvex.core.model.ThinkingLevel
+import com.anvex.core.model.Usage
 import java.io.File
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.withLock
@@ -31,9 +32,17 @@ class PiChatBridge(
         val finalText: String = "",
         val error: String? = null,
         val sessionFile: String? = null,
+        val reasoning: String = "",
+        val usage: Usage? = null,
+        val toolActions: List<PiTranscriptReducer.ToolCallUi> = emptyList(),
     )
 
-    data class Snapshot(val streamText: String, val statusLine: String?)
+    data class Snapshot(
+        val streamText: String,
+        val statusLine: String?,
+        val streamReasoning: String = "",
+        val toolActions: List<PiTranscriptReducer.ToolCallUi> = emptyList(),
+    )
 
     /**
      * Audit 02: turns for the same chat were not single-flighted — two
@@ -57,10 +66,32 @@ class PiChatBridge(
         modelsJson: JSONObject?,
         approvalPrompt: PiEngine.ApprovalPrompt,
         extraExtensions: List<String> = emptyList(),
+        images: List<PiEngine.ImageAttachment> = emptyList(),
+        systemPrompt: String? = null,
+        appendSystemPrompt: String? = null,
+        noTools: Boolean = false,
         onSnapshot: (Snapshot) -> Unit = {},
     ): TurnOutcome {
         return turnMutexes.computeIfAbsent(chatKey) { kotlinx.coroutines.sync.Mutex() }
-            .withLock { runTurnLocked(chatKey = chatKey, projectRoot = projectRoot, prompt = prompt, providerName = providerName, modelId = modelId, thinkingLevel = thinkingLevel, apiKey = apiKey, modelsJson = modelsJson, approvalPrompt = approvalPrompt, extraExtensions = extraExtensions, onSnapshot = onSnapshot) }
+            .withLock {
+                runTurnLocked(
+                    chatKey = chatKey,
+                    projectRoot = projectRoot,
+                    prompt = prompt,
+                    providerName = providerName,
+                    modelId = modelId,
+                    thinkingLevel = thinkingLevel,
+                    apiKey = apiKey,
+                    modelsJson = modelsJson,
+                    approvalPrompt = approvalPrompt,
+                    extraExtensions = extraExtensions,
+                    images = images,
+                    systemPrompt = systemPrompt,
+                    appendSystemPrompt = appendSystemPrompt,
+                    noTools = noTools,
+                    onSnapshot = onSnapshot,
+                )
+            }
     }
 
     private suspend fun runTurnLocked(
@@ -74,6 +105,10 @@ class PiChatBridge(
         modelsJson: JSONObject?,
         approvalPrompt: PiEngine.ApprovalPrompt,
         extraExtensions: List<String> = emptyList(),
+        images: List<PiEngine.ImageAttachment> = emptyList(),
+        systemPrompt: String? = null,
+        appendSystemPrompt: String? = null,
+        noTools: Boolean = false,
         onSnapshot: (Snapshot) -> Unit = {},
     ): TurnOutcome {
         val reducer = PiTranscriptReducer()
@@ -88,12 +123,16 @@ class PiChatBridge(
                 apiKey = apiKey,
                 modelsJson = modelsJson,
                 sessionFile = sessionFileFor(chatKey),
+                systemPrompt = systemPrompt,
+                appendSystemPrompt = appendSystemPrompt,
+                noTools = noTools,
                 extraExtensions = extraExtensions,
                 sessionId = "chat-$chatKey",
                 projectId = chatKey,
             ),
             prompt = prompt,
             approvalPrompt = approvalPrompt,
+            images = images,
             onEvent = { record ->
                 reducer.onEvent(record)
                 // Audit P-17: every token delta used to materialize the
@@ -105,18 +144,57 @@ class PiChatBridge(
                 if (now - lastSnapshotMs >= snapshotMinIntervalMs) {
                     lastSnapshotMs = now
                     snapshotPending = false
-                    onSnapshot(Snapshot(reducer.streamText, reducer.statusLine))
+                    onSnapshot(
+                        Snapshot(
+                            streamText = reducer.streamText,
+                            statusLine = reducer.statusLine,
+                            streamReasoning = reducer.streamReasoning,
+                            toolActions = reducer.toolActions,
+                        ),
+                    )
                 } else {
                     snapshotPending = true
                 }
             },
         )
-        if (snapshotPending) onSnapshot(Snapshot(reducer.streamText, reducer.statusLine))
+        if (snapshotPending) {
+            onSnapshot(
+                Snapshot(
+                    streamText = reducer.streamText,
+                    statusLine = reducer.statusLine,
+                    streamReasoning = reducer.streamReasoning,
+                    toolActions = reducer.toolActions,
+                ),
+            )
+        }
         if (result.sessionFile != null) saveSessionFile(chatKey, result.sessionFile)
         return when {
-            !result.success -> TurnOutcome(false, error = result.error ?: "Pi run failed", sessionFile = result.sessionFile)
-            reducer.errorText != null -> TurnOutcome(false, finalText = reducer.finalText, error = reducer.errorText, sessionFile = result.sessionFile)
-            else -> TurnOutcome(true, finalText = reducer.finalText, sessionFile = result.sessionFile)
+            !result.success -> TurnOutcome(
+                success = false,
+                finalText = reducer.finalText,
+                error = result.error ?: "Pi run failed",
+                sessionFile = result.sessionFile,
+                reasoning = reducer.finalReasoning,
+                usage = reducer.usage,
+                toolActions = reducer.toolActions,
+            )
+            reducer.errorText != null -> TurnOutcome(
+                success = false,
+                finalText = reducer.finalText,
+                error = reducer.errorText,
+                sessionFile = result.sessionFile,
+                reasoning = reducer.finalReasoning,
+                usage = reducer.usage,
+                toolActions = reducer.toolActions,
+            )
+            else -> TurnOutcome(
+                success = true,
+                finalText = reducer.finalText,
+                sessionFile = result.sessionFile,
+                reasoning = reducer.finalReasoning,
+                usage = reducer.usage,
+                toolActions = reducer.toolActions,
+            )
         }
     }
 

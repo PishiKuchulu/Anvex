@@ -154,6 +154,11 @@ class OpenCodeClient(
      * the true gate state. A 200 here would mean upstream policy changed — report
      * success honestly then; anything else is reported with its exact status.
      */
+    override suspend fun testModel(): ValidationResult = when (kind) {
+        ProviderKind.OPENCODE_ZEN -> transport.testModel()
+        else -> validateConnection()
+    }
+
     private suspend fun validateFreeTierChat(t0: Long, modelsFound: Int): ValidationResult {
         return try {
             transport.probeChatEndpoint(honestHttp)

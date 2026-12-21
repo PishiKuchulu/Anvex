@@ -71,4 +71,40 @@ class PiTranscriptReducerTest {
         )
         assertEquals("boom", r.errorText)
     }
+
+    @Test
+    fun `thinking deltas and message end thinking blocks accumulate`() {
+        val r = PiTranscriptReducer()
+        r.onEvent(assistantStart())
+        r.onEvent(rec("""{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":"Step 1"}}"""))
+        r.onEvent(rec("""{"type":"message_update","assistantMessageEvent":{"type":"thinking_delta","delta":" done"}}"""))
+        assertEquals("Step 1 done", r.streamReasoning)
+        r.onEvent(
+            rec(
+                """{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"thinking","thinking":"Step 1 done"},{"type":"text","text":"Answer"}],"usage":{"input":100,"output":25,"totalTokens":125}}}""",
+            ),
+        )
+        assertEquals("", r.streamReasoning)
+        assertEquals("Step 1 done", r.finalReasoning)
+        assertEquals("Answer", r.finalText)
+        assertEquals(100L, r.usage?.promptTokens)
+        assertEquals(25L, r.usage?.completionTokens)
+        assertEquals(125L, r.usage?.totalTokens)
+    }
+
+    @Test
+    fun `tool execution start and end track status cards`() {
+        val r = PiTranscriptReducer()
+        r.onEvent(rec("""{"type":"tool_execution_start","toolCallId":"t1","toolName":"read","args":{"path":"a.txt"}}"""))
+        r.onEvent(rec("""{"type":"tool_execution_end","toolCallId":"t1","toolName":"read","isError":false}"""))
+        r.onEvent(rec("""{"type":"tool_execution_start","toolCallId":"t2","toolName":"bash","args":{"command":"ls"}}"""))
+        r.onEvent(rec("""{"type":"tool_execution_end","toolCallId":"t2","toolName":"bash","isError":true}"""))
+        assertEquals(2, r.toolActions.size)
+        assertEquals("read", r.toolActions[0].toolName)
+        assertEquals("a.txt", r.toolActions[0].target)
+        assertEquals(com.anvex.core.model.ActionStatus.COMPLETE, r.toolActions[0].status)
+        assertEquals("bash", r.toolActions[1].toolName)
+        assertEquals("ls", r.toolActions[1].target)
+        assertEquals(com.anvex.core.model.ActionStatus.FAILED, r.toolActions[1].status)
+    }
 }

@@ -107,6 +107,7 @@ class GeminiClient(
         var usage: Usage? = null
         var failure: AiError? = null
         var tokenCount = 0
+        var lastFinishReason: String? = null
 
         Sse.stream(http, req) { err -> failure = err }.collect { frame ->
             val obj = try { json.parseToJsonElement(frame.data).jsonObjectOrNull } catch (_: Exception) { null }
@@ -123,6 +124,7 @@ class GeminiClient(
             }
             val candidate = obj["candidates"]?.jsonArrayOrNull?.firstOrNull()?.jsonObjectOrNull
             val finishReason = candidate?.get("finishReason")?.jsonPrimitiveOrNull?.contentOrNull
+            if (!finishReason.isNullOrBlank()) lastFinishReason = finishReason
             if (finishReason.equals("SAFETY", ignoreCase = true) || finishReason.equals("BLOCKLIST", ignoreCase = true) || finishReason.equals("PROHIBITED_CONTENT", ignoreCase = true)) {
                 failure = AiError(AiError.Kind.PROTOCOL, "Gemini blocked the response: ${finishReason}")
                 return@collect
@@ -164,7 +166,7 @@ class GeminiClient(
         val err = failure
         when {
             err != null -> emit(StreamEvent.Failed(err))
-            tokenCount > 0 -> emit(StreamEvent.Completed("STOP", usage))
+            tokenCount > 0 -> emit(StreamEvent.Completed(lastFinishReason ?: "STOP", usage))
             else -> emit(StreamEvent.Failed(AiError(AiError.Kind.PROTOCOL, "Stream ended without content")))
         }
     }.flowOn(Dispatchers.IO)
@@ -200,6 +202,44 @@ class GeminiClient(
         return try {
             val models = listModels()
             ValidationResult(true, System.currentTimeMillis() - t0, "Connected. ${models.size} models available.", models.size)
+        } catch (e: AiHttpException) {
+            ValidationResult(false, System.currentTimeMillis() - t0, Sse.mapHttpError(e.code, e.body ?: "").message)
+        } catch (e: Exception) {
+            ValidationResult(false, System.currentTimeMillis() - t0, "Network error: ${e.message ?: "unreachable"}")
+        }
+    }
+
+    override suspend fun testModel(): ValidationResult {
+        val t0 = System.currentTimeMillis()
+        return try {
+            val model = runtime.config.model
+            val body = buildJsonObject {
+                put("contents", buildJsonArray {
+                    add(buildJsonObject {
+                        put("role", "user")
+                        put("parts", buildJsonArray { add(buildJsonObject { put("text", "ping") }) })
+                    })
+                })
+                put("generationConfig", buildJsonObject { put("maxOutputTokens", 1) })
+            }
+            val urlBuilder = base.toHttpUrl().newBuilder()
+            if (!urlBuilder.build().pathSegments.any { it.equals("v1beta", ignoreCase = true) }) {
+                urlBuilder.addPathSegment("v1beta")
+            }
+            val url = urlBuilder
+                .addPathSegment("models")
+                .addPathSegment("$model:generateContent")
+                .build()
+            val builder = Request.Builder()
+                .url(url)
+                .header("x-goog-api-key", runtime.apiKey)
+                .header("Content-Type", "application/json")
+            for ((k, v) in runtime.config.extraHeaders) builder.header(k, v)
+            val req = builder
+                .post(body.toString().toRequestBody("application/json".toMediaType()))
+                .build()
+            makeCall(http, req) { "OK" }
+            ValidationResult(true, System.currentTimeMillis() - t0, "Connected (model responded).")
         } catch (e: AiHttpException) {
             ValidationResult(false, System.currentTimeMillis() - t0, Sse.mapHttpError(e.code, e.body ?: "").message)
         } catch (e: Exception) {

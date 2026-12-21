@@ -366,7 +366,7 @@ class ActionDispatcher(
         // H-02/H-03: same refusal as the translated `cat` branch — a
         // public read entry point must not become a second way to read
         // secrets. Extracted attachments keep their carve-out.
-        if (SensitivePaths.isSensitive(safe) && !SensitivePaths.isReadableExtractedAttachment(safe)) {
+        if (SensitivePaths.isSensitive(safe) && !SensitivePaths.isReadableAttachment(safe)) {
             return ActionResult(false, null, "Refused: '$safe' is a protected file (secrets/app metadata are never exposed to tools).", emptyList(), elapsed(t0), com.anvex.core.model.ActionStatus.FAILED)
         }
         val content = fs.readFile(safe)
@@ -504,7 +504,7 @@ class ActionDispatcher(
                 // the read tool, so every read surface agrees.
                 val safe = PathSanitizer.sanitizeOrNull(effect.path)
                 if (safe != null && SensitivePaths.isSensitive(safe) &&
-                    !SensitivePaths.isReadableExtractedAttachment(safe)
+                    !SensitivePaths.isReadableAttachment(safe)
                 ) {
                     throw IllegalStateException("Refused: '$safe' is a protected file (secrets/app metadata are never exposed to tools).")
                 }

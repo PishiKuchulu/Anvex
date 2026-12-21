@@ -43,4 +43,22 @@ class SensitivePathsBypassTest {
             )
         )
     }
+
+    @Test
+    fun `regular attachments are readable unless secret`() {
+        assertTrue(SensitivePaths.isReadableAttachment(".anvex/attachments/abcd1234-notes.txt"))
+        assertFalse(
+            SensitivePaths.commandReferencesSensitiveOutsideExtracted(
+                "cat .anvex/attachments/abcd1234-notes.txt"
+            )
+        )
+        assertFalse(SensitivePaths.isReadableAttachment(".anvex/attachments/abcd1234-.env"))
+        assertFalse(SensitivePaths.isReadableAttachment(".anvex/attachments/.env"))
+        assertFalse(SensitivePaths.isReadableAttachment(".anvex/settings.json"))
+        assertTrue(
+            SensitivePaths.commandReferencesSensitiveOutsideExtracted(
+                "cat .anvex/settings.json"
+            )
+        )
+    }
 }
