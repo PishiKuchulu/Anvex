@@ -959,5 +959,8 @@ private val FA: Map<String, String> = mapOf(
     "Copy output" to "کپی کردن خروجی",
     "Android build runtime: %1\$s" to "ران‌تایم ساخت اندروید: %1\$s",
     "Journal trimmed: %1\$d earlier change(s) not shown" to "دفتر ثبت کوتاه شده است: %1\$d تغییر قبلی نمایش داده نمی‌شود",
+    // Pi-only engine panel strings.
+    "Pi agent engine" to "موتور عامل Pi",
+    "Pi coding agent is the active engine for all chats and agent tasks" to "عامل کدنویسی Pi موتور فعال برای همه‌ی گفت‌وگوها و وظایف عامل است",
 
 )
