@@ -107,4 +107,19 @@ class PiTranscriptReducerTest {
         assertEquals("ls", r.toolActions[1].target)
         assertEquals(com.anvex.core.model.ActionStatus.FAILED, r.toolActions[1].status)
     }
+
+    @Test
+    fun `stage 3 host tool targets are extracted cleanly`() {
+        val r = PiTranscriptReducer()
+        r.onEvent(rec("""{"type":"tool_execution_start","toolCallId":"h1","toolName":"web_search","args":{"query":"pi agent"}}"""))
+        r.onEvent(rec("""{"type":"tool_execution_start","toolCallId":"h2","toolName":"web_fetch","args":{"url":"https://example.com"}}"""))
+        r.onEvent(rec("""{"type":"tool_execution_start","toolCallId":"h3","toolName":"anvex_artifact","args":{"format":"pdf","outputName":"notes.pdf"}}"""))
+        r.onEvent(rec("""{"type":"tool_execution_start","toolCallId":"h4","toolName":"mcp_call","args":{"server":"docs","tool":"lookup"}}"""))
+        r.onEvent(rec("""{"type":"tool_execution_start","toolCallId":"h5","toolName":"anvex_memory","args":{"op":"add","text":"Concise"}}"""))
+        assertEquals("pi agent", r.toolActions[0].target)
+        assertEquals("https://example.com", r.toolActions[1].target)
+        assertEquals("notes.pdf", r.toolActions[2].target)
+        assertEquals("docs/lookup", r.toolActions[3].target)
+        assertEquals("add", r.toolActions[4].target)
+    }
 }

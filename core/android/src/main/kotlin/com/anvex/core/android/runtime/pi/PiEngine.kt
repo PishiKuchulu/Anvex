@@ -57,6 +57,32 @@ class PiEngine(
     /** Inline image attachment forwarded via Pi's RPC `prompt.images` field. */
     data class ImageAttachment(val data: String, val mimeType: String)
 
+    /** Feature flags enabling Anvex host tools registered by `ext/anvex-tools.ts`. */
+    data class AnvexToolsConfig(
+        val memory: Boolean = false,
+        val web: Boolean = false,
+        val rag: Boolean = false,
+        val artifacts: Boolean = false,
+        val mcp: Boolean = false,
+    ) {
+        val anyEnabled: Boolean get() = memory || web || rag || artifacts || mcp
+
+        fun toJson(): JSONObject = JSONObject()
+            .put("memory", memory)
+            .put("web", web)
+            .put("rag", rag)
+            .put("artifacts", artifacts)
+            .put("mcp", mcp)
+    }
+
+    /** Result returned to `ext/anvex-tools.ts` for one `anvex_host_call`. */
+    data class HostToolResult(val ok: Boolean, val text: String)
+
+    /** Executes one host-side Anvex tool requested by the Pi runtime. */
+    fun interface HostToolHandler {
+        suspend fun invoke(toolName: String, params: JSONObject): HostToolResult
+    }
+
     data class RunConfig(
         val providerName: String? = null,
         val modelId: String? = null,
@@ -70,8 +96,12 @@ class PiEngine(
         val systemPrompt: String? = null,
         /** Append to Pi's default system prompt (`--append-system-prompt`). */
         val appendSystemPrompt: String? = null,
-        /** Disable Pi tools (`--no-tools`), e.g. for pure direct chat. */
+        /** Disable ALL Pi tools (`--no-tools`), e.g. for pure direct chat with no host tools. */
         val noTools: Boolean = false,
+        /** Disable Pi's built-in file/shell tools (`--no-builtin-tools`) while keeping extension tools active. */
+        val noBuiltinTools: Boolean = false,
+        /** Enabled Anvex host tools loaded via `ext/anvex-tools.ts`. */
+        val anvexTools: AnvexToolsConfig? = null,
         /** Extra Pi extensions to load (after the gateway). Absolute paths. */
         val extraExtensions: List<String> = emptyList(),
         /**
@@ -100,6 +130,7 @@ class PiEngine(
         prompt: String,
         approvalPrompt: ApprovalPrompt,
         images: List<ImageAttachment> = emptyList(),
+        hostToolHandler: HostToolHandler? = null,
         onEvent: (JSONObject) -> Unit = {},
     ): RunResult = coroutineScope {
         val runtimeDir = PiRuntime.ensureInstalled(context)
@@ -204,6 +235,10 @@ class PiEngine(
             if (!config.systemPrompt.isNullOrBlank()) configJson.put("systemPrompt", config.systemPrompt)
             if (!config.appendSystemPrompt.isNullOrBlank()) configJson.put("appendSystemPrompt", config.appendSystemPrompt)
             if (config.noTools) configJson.put("noTools", true)
+            if (config.noBuiltinTools) configJson.put("noBuiltinTools", true)
+            if (config.anvexTools?.anyEnabled == true) {
+                configJson.put("anvexTools", config.anvexTools.toJson())
+            }
             // SEC-002 (forensic audit, 2026-11-07): the agent dir is
             // ALWAYS set explicitly — app-private, per project — so the
             // driver's in-project fallback can never apply in production.
@@ -249,6 +284,26 @@ class PiEngine(
                                 handleUiRequest(record, config, projectRoot, approvalPrompt, sessionWrites, promptedScriptRuns) { response ->
                                     send(response)
                                 }
+                            }
+                        }
+                        "anvex_host_call" -> launch {
+                            val callId = record.optString("id")
+                            val toolName = record.optString("tool")
+                            val params = record.optJSONObject("params") ?: JSONObject()
+                            val result = runCatching {
+                                hostToolHandler?.invoke(toolName, params)
+                                    ?: HostToolResult(false, "Host tool bridge is not configured.")
+                            }.getOrElse { e ->
+                                HostToolResult(false, e.message?.take(300) ?: e::class.simpleName.orEmpty())
+                            }
+                            runCatching {
+                                send(
+                                    JSONObject()
+                                        .put("type", "anvex_host_response")
+                                        .put("id", callId)
+                                        .put("ok", result.ok)
+                                        .put("text", result.text),
+                                )
                             }
                         }
                         else -> {

@@ -221,4 +221,42 @@ class PiMappingsTest {
         )
         assertNull(PiProviderMapping.forRuntime(runtime))
     }
+
+    @Test
+    fun `stage 3 host tools map to expected safety policies and summaries`() {
+        val search = PiToolMapping.toBoltAction("web_search", input("""{"query":"kotlin coroutines"}"""))
+        assertTrue(search is BoltAction.ToolAction)
+        assertFalse(ActionSafetyPolicy.assess(search).requiresApproval)
+        assertEquals("web_search: kotlin coroutines", PiToolMapping.summarize("web_search", input("""{"query":"kotlin coroutines"}""")))
+
+        val fetch = PiToolMapping.toBoltAction("web_fetch", input("""{"url":"https://example.com"}"""))
+        assertTrue(fetch is BoltAction.ToolAction)
+        assertFalse(ActionSafetyPolicy.assess(fetch).requiresApproval)
+        assertEquals("web_fetch: https://example.com", PiToolMapping.summarize("web_fetch", input("""{"url":"https://example.com"}""")))
+
+        val rag = PiToolMapping.toBoltAction("search_code", input("""{"query":"authentication"}"""))
+        assertTrue(rag is BoltAction.ToolAction)
+        assertFalse(ActionSafetyPolicy.assess(rag).requiresApproval)
+        assertEquals("search_code: authentication", PiToolMapping.summarize("search_code", input("""{"query":"authentication"}""")))
+
+        val memory = PiToolMapping.toBoltAction("anvex_memory", input("""{"op":"add","text":"Prefers Persian"}"""))
+        assertTrue(memory is BoltAction.ToolAction)
+        assertFalse(ActionSafetyPolicy.assess(memory).requiresApproval)
+        assertEquals("anvex_memory: add: Prefers Persian", PiToolMapping.summarize("anvex_memory", input("""{"op":"add","text":"Prefers Persian"}""")))
+
+        val mcpList = PiToolMapping.toBoltAction("mcp_list", input("""{}"""))
+        assertTrue(mcpList is BoltAction.ToolAction)
+        assertFalse(ActionSafetyPolicy.assess(mcpList).requiresApproval)
+        assertEquals("mcp_list: list servers", PiToolMapping.summarize("mcp_list", input("""{}""")))
+
+        val mcpCall = PiToolMapping.toBoltAction("mcp_call", input("""{"server":"gh","tool":"create_issue"}"""))
+        assertTrue(mcpCall is BoltAction.ToolAction)
+        assertTrue(ActionSafetyPolicy.assess(mcpCall).requiresApproval)
+        assertEquals("mcp_call: gh/create_issue", PiToolMapping.summarize("mcp_call", input("""{"server":"gh","tool":"create_issue"}""")))
+
+        val artifactSmall = PiToolMapping.toBoltAction("anvex_artifact", input("""{"format":"pdf","outputName":"report.pdf","content":"hi"}"""))
+        assertTrue(artifactSmall is BoltAction.ArtifactAction)
+        assertFalse(ActionSafetyPolicy.assess(artifactSmall).requiresApproval)
+        assertEquals("anvex_artifact: pdf: report.pdf", PiToolMapping.summarize("anvex_artifact", input("""{"format":"pdf","outputName":"report.pdf"}""")))
+    }
 }

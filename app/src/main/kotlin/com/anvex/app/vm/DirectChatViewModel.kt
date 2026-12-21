@@ -527,7 +527,18 @@ class DirectChatViewModel : ViewModel() {
                     budget -= chunk.length
                 }
             }
-            val systemPrompt = buildDirectSystemPrompt()
+            val appSettingsForTools = runCatching { graph.settings.settings.first() }.getOrNull()
+            val (hostExecutor, toolsConfig, _) =
+                com.anvex.core.android.runtime.pi.PiHostToolExecutor.forAppGraph(
+                    graph = graph,
+                    projectId = null,
+                    appSettings = appSettingsForTools,
+                    isDirectChat = true,
+                    onStatus = { status ->
+                        _piUi.value = _piUi.value.copy(statusLine = status)
+                    },
+                )
+            val systemPrompt = buildDirectSystemPrompt(hostExecutor, toolsConfig)
             _piUi.value = AgentUiState(streaming = true, statusLine = "Thinking…")
             val snapFlow = MutableStateFlow<com.anvex.core.android.runtime.pi.PiChatBridge.Snapshot?>(null)
             val snapCollector = launch {
@@ -555,11 +566,15 @@ class DirectChatViewModel : ViewModel() {
                     modelsJson = mapped.modelsJson,
                     images = piImages,
                     systemPrompt = systemPrompt,
-                    noTools = true,
+                    noTools = !toolsConfig.anyEnabled,
+                    noBuiltinTools = toolsConfig.anyEnabled,
+                    anvexTools = toolsConfig.takeIf { it.anyEnabled },
+                    hostToolHandler = hostExecutor,
                     approvalPrompt = PiEngine.ApprovalPrompt { false },
                     onSnapshot = { snap -> snapFlow.value = snap },
                 )
                 snapCollector.cancel()
+                val memoryNote = hostExecutor.memoryNote()
                 val pricedUsage = outcome.usage?.let { u ->
                     val inputPrice = provider.inputPricePerMillion
                     val outputPrice = provider.outputPricePerMillion
@@ -585,7 +600,7 @@ class DirectChatViewModel : ViewModel() {
                             ),
                         )
                     }
-                    _piUi.value = AgentUiState()
+                    _piUi.value = AgentUiState(memoryNote = memoryNote)
                 } else {
                     val errText = outcome.error ?: "Pi run failed."
                     if (outcome.finalText.isNotBlank()) {
@@ -606,6 +621,7 @@ class DirectChatViewModel : ViewModel() {
                     _piUi.value = AgentUiState(
                         error = AiError(AiError.Kind.UNKNOWN, errText),
                         engineError = outcome.error,
+                        memoryNote = memoryNote,
                     )
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -622,10 +638,17 @@ class DirectChatViewModel : ViewModel() {
         }
     }
 
-    private suspend fun buildDirectSystemPrompt(): String = buildString {
+    private suspend fun buildDirectSystemPrompt(
+        hostExecutor: com.anvex.core.android.runtime.pi.PiHostToolExecutor,
+        toolsConfig: PiEngine.AnvexToolsConfig,
+    ): String = buildString {
         append(
             "You are Anvex, a helpful AI assistant running inside the Anvex Android app. " +
-                "This is a direct conversation with no project workspace or tools attached. " +
+                if (toolsConfig.anyEnabled) {
+                    "This is a direct conversation with no project workspace or file/shell tools attached. "
+                } else {
+                    "This is a direct conversation with no project workspace or tools attached. "
+                } +
                 "Answer directly in concise Markdown. Reply in the language of the user's latest message " +
                 "(Persian in, Persian out). Keep code, identifiers, and file names in English.",
         )
@@ -639,6 +662,10 @@ class DirectChatViewModel : ViewModel() {
         val customInstr = appSettings?.customInstructions.orEmpty()
         if (customInstr.isNotBlank()) {
             append("\n\n<user_instructions>\n").append(customInstr.trim().take(4_000)).append("\n</user_instructions>")
+        }
+        val toolGuidance = hostExecutor.promptGuidance()
+        if (toolGuidance.isNotBlank()) {
+            append("\n\n<anvex_tools>\n").append(toolGuidance).append("\n</anvex_tools>")
         }
     }
 

@@ -62,7 +62,26 @@ class PiTaskBridge(
                     "Provider kind ${runtime.config.kind} is not supported by the Pi engine yet",
                 )
             task.checkpoint("pi-boot", mapped.providerName + "/" + mapped.modelId)
-            val thinking = settings.settings.first().thinkingLevel
+            val appSettings = settings.settings.first()
+            val thinking = appSettings.thinkingLevel
+            val graph = com.anvex.core.android.AppGraph.get()
+            val (hostExecutor, toolsConfig, enabledMcp) = PiHostToolExecutor.forAppGraph(
+                graph = graph,
+                projectId = projectId,
+                appSettings = appSettings,
+                isDirectChat = false,
+            )
+            val toolGuidance = hostExecutor.promptGuidance(enabledMcp)
+            val appendSystemPrompt = buildString {
+                if (appSettings.memoryEnabled) {
+                    val memBlock = runCatching { graph.memory.promptBlock() }.getOrDefault("")
+                    if (memBlock.isNotBlank()) append("<user_memory>\n").append(memBlock).append("\n</user_memory>")
+                }
+                if (toolGuidance.isNotBlank()) {
+                    if (isNotEmpty()) append("\n\n")
+                    append("<anvex_tools>\n").append(toolGuidance).append("\n</anvex_tools>")
+                }
+            }.ifBlank { null }
             val result = piEngine.run(
                 projectRoot = root,
                 config = PiEngine.RunConfig(
@@ -72,11 +91,14 @@ class PiTaskBridge(
                     apiKey = runtime.apiKey,
                     modelsJson = mapped.modelsJson,
                     sessionFile = payload.optString("sessionFile").ifBlank { null },
+                    appendSystemPrompt = appendSystemPrompt,
+                    anvexTools = toolsConfig.takeIf { it.anyEnabled },
                     sessionId = "task-${task.task.id}",
                     projectId = projectId,
                 ),
                 prompt = effectivePrompt,
                 approvalPrompt = PiEngine.ApprovalPrompt { false },
+                hostToolHandler = hostExecutor,
             )
             if (result.sessionFile != null) task.checkpoint("pi-session", result.sessionFile)
             if (result.success) {

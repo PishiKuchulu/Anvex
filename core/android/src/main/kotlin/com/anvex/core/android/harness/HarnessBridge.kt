@@ -1213,15 +1213,38 @@ class HarnessBridge(
                 ),
             )
         }
+        val appSettings = runCatching { graph.settings.settings.first() }.getOrNull()
+        val (hostExecutor, toolsConfig, enabledMcp) =
+            com.anvex.core.android.runtime.pi.PiHostToolExecutor.forAppGraph(
+                graph = graph,
+                projectId = projectId,
+                appSettings = appSettings,
+                isDirectChat = false,
+                onStatus = { status ->
+                    _piUi.value = _piUi.value.copy(statusLine = status)
+                },
+            )
         val appendSystemPrompt = buildString {
             append("Reply in the language of the user's latest message (Persian in, Persian out). Keep code, identifiers, and file names in English.")
-            val appSettings = runCatching { graph.settings.settings.first() }.getOrNull()
             if (appSettings?.memoryEnabled == true) {
                 val memBlock = runCatching { graph.memory.promptBlock() }.getOrDefault("")
                 if (memBlock.isNotBlank()) append("\n\n<user_memory>\n").append(memBlock).append("\n</user_memory>")
             }
             val customInstr = appSettings?.customInstructions.orEmpty()
             if (customInstr.isNotBlank()) append("\n\n<user_instructions>\n").append(customInstr.trim().take(4_000)).append("\n</user_instructions>")
+            if (toolsConfig.rag && text.isNotBlank()) {
+                val ragBlock = runCatching {
+                    val manager = graph.androidRuntime.ragManager() ?: return@runCatching ""
+                    val hits = manager.search(projectId, text, k = 4)
+                    if (hits.isEmpty()) ""
+                    else hits.joinToString("\n\n") { h ->
+                        "${h.path}:${h.startLine}-${h.endLine}\n${h.text.trim().take(1_200)}"
+                    }
+                }.getOrDefault("")
+                if (ragBlock.isNotBlank()) append("\n\n<rag_context>\n").append(ragBlock.take(6_000)).append("\n</rag_context>")
+            }
+            val toolGuidance = hostExecutor.promptGuidance(enabledMcp)
+            if (toolGuidance.isNotBlank()) append("\n\n<anvex_tools>\n").append(toolGuidance).append("\n</anvex_tools>")
         }
         _piUi.value = AgentUiState(streaming = true, statusLine = "Pi is starting…", filesRevision = piFilesRevision)
         try {
@@ -1235,6 +1258,8 @@ class HarnessBridge(
                 apiKey = runtime.apiKey,
                 modelsJson = mapped.modelsJson,
                 appendSystemPrompt = appendSystemPrompt,
+                anvexTools = toolsConfig.takeIf { it.anyEnabled },
+                hostToolHandler = hostExecutor,
                 approvalPrompt = PiEngine.ApprovalPrompt { false },
                 onSnapshot = { snap ->
                     _piUi.value = AgentUiState(
@@ -1250,7 +1275,8 @@ class HarnessBridge(
             if (staged != null) {
                 runCatching { graph.projects.syncBackStagedCopy(projectId, staged) }
             }
-            val toolSummary = piToolsToSummary(outcome.toolActions)
+            val toolSummary = piToolsToSummary(outcome.toolActions, hostExecutor.generatedArtifacts.toList())
+            val memoryNote = hostExecutor.memoryNote()
             val reasoningText = outcome.reasoning.takeIf { it.isNotBlank() }?.take(20_000)
             if (outcome.success) {
                 if (outcome.finalText.isNotBlank() || toolSummary != null) {
@@ -1270,7 +1296,7 @@ class HarnessBridge(
                     )
                 }
                 piFilesRevision++
-                _piUi.value = AgentUiState(filesRevision = piFilesRevision, completedArtifact = toolSummary)
+                _piUi.value = AgentUiState(filesRevision = piFilesRevision, completedArtifact = toolSummary, memoryNote = memoryNote)
             } else {
                 val errText = outcome.error ?: "Pi run failed."
                 if (outcome.finalText.isNotBlank() || toolSummary != null) {
@@ -1295,6 +1321,7 @@ class HarnessBridge(
                     engineError = outcome.error,
                     filesRevision = piFilesRevision,
                     completedArtifact = toolSummary,
+                    memoryNote = memoryNote,
                 )
             }
             runCatching { graph.projects.refreshType(projectId) }
@@ -1341,22 +1368,28 @@ class HarnessBridge(
             ),
         )
 
-    private fun piToolsToSummary(tools: List<PiTranscriptReducer.ToolCallUi>): ArtifactSummary? =
-        if (tools.isEmpty()) null
+    private fun piToolsToSummary(
+        tools: List<PiTranscriptReducer.ToolCallUi>,
+        deliverables: List<ActionRecord> = emptyList(),
+    ): ArtifactSummary? {
+        val actionRecords = tools.map { t ->
+            val isFileTool = t.toolName in setOf("read", "write", "edit", "ls")
+            ActionRecord(
+                actionId = t.id,
+                type = t.toolName,
+                filePath = t.target?.takeIf { isFileTool },
+                command = t.target?.takeIf { !isFileTool },
+                status = t.status.name,
+            )
+        }
+        val all = actionRecords + deliverables
+        return if (all.isEmpty()) null
         else ArtifactSummary(
             id = "pi-tools",
             title = "Agent actions",
-            actions = tools.map { t ->
-                val isFileTool = t.toolName in setOf("read", "write", "edit", "ls")
-                ActionRecord(
-                    actionId = t.id,
-                    type = t.toolName,
-                    filePath = t.target?.takeIf { isFileTool },
-                    command = t.target?.takeIf { !isFileTool },
-                    status = t.status.name,
-                )
-            },
+            actions = all,
         )
+    }
 
     private fun emitEvent(type: String, build: kotlinx.serialization.json.JsonObjectBuilder.() -> Unit) {
         val payload = buildJsonObject(build)

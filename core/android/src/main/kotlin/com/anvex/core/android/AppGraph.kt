@@ -98,6 +98,13 @@ class AppGraph private constructor(private val app: Application) {
     val artifactManager: ArtifactManager = ArtifactManager(app)
     /** v4.2: long-term memory shared by every chat session. */
     val memory: com.anvex.core.android.repo.MemoryRepository = com.anvex.core.android.repo.MemoryRepository(app)
+    /** Stage 3: shared host tool executors for the Pi engine (web, MCP). */
+    val agentTools: com.anvex.core.android.tools.AgentToolExecutor =
+        com.anvex.core.android.tools.AgentToolExecutor()
+    val mcpStore: com.anvex.core.android.mcp.McpServerStore =
+        com.anvex.core.android.mcp.McpServerStore(app)
+    val mcpRunner: com.anvex.core.android.mcp.McpToolRunner =
+        com.anvex.core.android.mcp.McpToolRunner(mcpStore)
 
     /** v4.9: Pi coding agent engine (see runtime/pi). */
     val piEngine: com.anvex.core.android.runtime.pi.PiEngine =

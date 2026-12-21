@@ -50,6 +50,40 @@ object PiToolMapping {
             )
             toolName == "find" -> BoltAction.ToolAction("read", input.optString("pattern"))
             toolName == "ls" -> BoltAction.ToolAction("read", input.optString("path"))
+            toolName == "web_search" -> BoltAction.ToolAction("search", input.optString("query"))
+            toolName == "web_fetch" -> BoltAction.ToolAction("fetch", input.optString("url"))
+            toolName == "search_code" -> BoltAction.ToolAction("search_code", input.optString("query"))
+            toolName == "anvex_memory" -> BoltAction.ToolAction(
+                "memory",
+                listOf(input.optString("op"), input.optString("text").ifBlank { input.optString("id") })
+                    .filter { it.isNotBlank() }
+                    .joinToString(": "),
+            )
+            toolName == "mcp_list" -> BoltAction.ToolAction("mcp_list", "")
+            toolName == "anvex_artifact" -> {
+                val pathsArr = input.optJSONArray("paths")
+                val paths = if (pathsArr != null) {
+                    List(pathsArr.length()) { i -> pathsArr.optString(i) }.filter { it.isNotBlank() }
+                } else emptyList()
+                BoltAction.ArtifactAction(
+                    content = input.optString("content"),
+                    format = input.optString("format"),
+                    outputName = input.optString("outputName"),
+                    paths = paths,
+                    title = input.optString("title"),
+                    source = input.optString("source"),
+                    durationSec = input.optInt("durationSec", 0),
+                    fps = input.optInt("fps", 0),
+                    width = input.optInt("width", 0),
+                    height = input.optInt("height", 0),
+                )
+            }
+            toolName == "mcp_call" -> BoltAction.ToolAction(
+                "mcp",
+                listOf(input.optString("server"), input.optString("tool"))
+                    .filter { it.isNotBlank() }
+                    .joinToString("/"),
+            )
             toolName == "mcp" || toolName.startsWith("mcp__") -> BoltAction.ToolAction("mcp", toolName)
             else -> BoltAction.UnknownAction(toolName, inputJson)
         }
@@ -245,6 +279,18 @@ object PiToolMapping {
             "bash" -> input.optString("command")
             "write", "edit", "read", "ls" -> input.optString("path")
             "grep", "find" -> input.optString("pattern")
+            "web_search", "search_code" -> input.optString("query")
+            "web_fetch" -> input.optString("url")
+            "anvex_memory" -> listOf(input.optString("op"), input.optString("text").ifBlank { input.optString("id") })
+                .filter { it.isNotBlank() }
+                .joinToString(": ")
+            "anvex_artifact" -> listOf(input.optString("format"), input.optString("outputName"))
+                .filter { it.isNotBlank() }
+                .joinToString(": ")
+            "mcp_call" -> listOf(input.optString("server"), input.optString("tool"))
+                .filter { it.isNotBlank() }
+                .joinToString("/")
+            "mcp_list" -> "list servers"
             else -> input.toString()
         }
         val trimmed = if (detail.length > 300) detail.take(300) + "…" else detail

@@ -119,6 +119,15 @@ class PiTranscriptReducer {
                     it.optString("path")
                         .ifBlank { it.optString("command") }
                         .ifBlank { it.optString("pattern") }
+                        .ifBlank { it.optString("query") }
+                        .ifBlank { it.optString("url") }
+                        .ifBlank { it.optString("outputName") }
+                        .ifBlank {
+                            listOf(it.optString("server"), it.optString("tool"))
+                                .filter { s -> s.isNotBlank() }
+                                .joinToString("/")
+                        }
+                        .ifBlank { it.optString("op") }
                 }?.takeIf { it.isNotBlank() }
                 if (!toolMap.containsKey(id)) toolOrder.add(id)
                 toolMap[id] = ToolCallUi(id = id, toolName = toolName, target = target, status = ActionStatus.RUNNING)

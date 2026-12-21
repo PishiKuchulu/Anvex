@@ -804,7 +804,23 @@ class ChatViewModel(
                     append("]")
                 }
             }
-            val appendSystemPrompt = buildPiAppendSystemPrompt()
+            val appSettingsForTools = runCatching { graph.settings.settings.first() }.getOrNull()
+            val (hostExecutor, toolsConfig, enabledMcp) =
+                com.anvex.core.android.runtime.pi.PiHostToolExecutor.forAppGraph(
+                    graph = graph,
+                    projectId = projectId,
+                    appSettings = appSettingsForTools,
+                    isDirectChat = false,
+                    onStatus = { status ->
+                        _piUi.value = _piUi.value.copy(statusLine = status)
+                    },
+                )
+            val appendSystemPrompt = buildPiAppendSystemPrompt(
+                userText = text,
+                hostExecutor = hostExecutor,
+                toolsConfig = toolsConfig,
+                enabledMcpServers = enabledMcp,
+            )
             val beforeSnapshot = withContext(Dispatchers.IO) { snapshotWorkspaceTextFiles(root) }
             _piUi.value = AgentUiState(streaming = true, statusLine = "Pi is starting…", filesRevision = piFilesRevision)
             // P-17: the bridge fires a snapshot per engine event, each a
@@ -839,6 +855,8 @@ class ChatViewModel(
                     modelsJson = mapped.modelsJson,
                     images = piImages,
                     appendSystemPrompt = appendSystemPrompt,
+                    anvexTools = toolsConfig.takeIf { it.anyEnabled },
+                    hostToolHandler = hostExecutor,
                     approvalPrompt = PiEngine.ApprovalPrompt { ask ->
                         val deferred = CompletableDeferred<Boolean>()
                         pendingPiDeferred = deferred
@@ -863,7 +881,8 @@ class ChatViewModel(
                             "${report.unchanged} unchanged, ${report.skipped} skipped."
                     } else null
                 } else null
-                val toolSummary = piToolActionsToSummary(outcome.toolActions)
+                val toolSummary = piToolActionsToSummary(outcome.toolActions, hostExecutor.generatedArtifacts.toList())
+                val memoryNote = hostExecutor.memoryNote()
                 val pricedUsage = pricePiUsage(outcome.usage, provider)
                 val reasoningText = outcome.reasoning.takeIf { it.isNotBlank() }?.take(20_000)
                 if (outcome.success) {
@@ -894,6 +913,7 @@ class ChatViewModel(
                     _piUi.value = AgentUiState(
                         filesRevision = piFilesRevision,
                         completedArtifact = toolSummary,
+                        memoryNote = memoryNote,
                     )
                     runCatching { graph.projects.refreshType(projectId) }
                 } else {
@@ -920,12 +940,14 @@ class ChatViewModel(
                             engineError = outcome.error,
                             filesRevision = piFilesRevision,
                             completedArtifact = toolSummary,
+                            memoryNote = memoryNote,
                         )
                     } else {
                         _piUi.value = AgentUiState(
                             error = AiError(AiError.Kind.UNKNOWN, errText + (syncNote?.let { " [$it]" } ?: "")),
                             engineError = outcome.error,
                             filesRevision = piFilesRevision,
+                            memoryNote = memoryNote,
                         )
                     }
                 }
@@ -971,7 +993,12 @@ class ChatViewModel(
         return true
     }
 
-    private suspend fun buildPiAppendSystemPrompt(): String = buildString {
+    private suspend fun buildPiAppendSystemPrompt(
+        userText: String,
+        hostExecutor: com.anvex.core.android.runtime.pi.PiHostToolExecutor,
+        toolsConfig: PiEngine.AnvexToolsConfig,
+        enabledMcpServers: List<com.anvex.core.ai.mcp.McpServerConfig>,
+    ): String = buildString {
         append("Reply in the language of the user's latest message (Persian in, Persian out). Keep code, identifiers, and file names in English.")
         val appSettings = runCatching { graph.settings.settings.first() }.getOrNull()
         if (appSettings?.memoryEnabled == true) {
@@ -990,6 +1017,23 @@ class ChatViewModel(
         }.getOrDefault("")
         if (projectCtx.isNotBlank()) {
             append("\n\n").append(projectCtx)
+        }
+        if (toolsConfig.rag && userText.isNotBlank()) {
+            val ragBlock = runCatching {
+                val manager = graph.androidRuntime.ragManager() ?: return@runCatching ""
+                val hits = manager.search(projectId, userText, k = 4)
+                if (hits.isEmpty()) ""
+                else hits.joinToString("\n\n") { h ->
+                    "${h.path}:${h.startLine}-${h.endLine}\n${h.text.trim().take(1_200)}"
+                }
+            }.getOrDefault("")
+            if (ragBlock.isNotBlank()) {
+                append("\n\n<rag_context>\n").append(ragBlock.take(6_000)).append("\n</rag_context>")
+            }
+        }
+        val toolGuidance = hostExecutor.promptGuidance(enabledMcpServers)
+        if (toolGuidance.isNotBlank()) {
+            append("\n\n<anvex_tools>\n").append(toolGuidance).append("\n</anvex_tools>")
         }
         val skillBlock = runCatching { graph.reliability.observePlugins().first() }
             .getOrDefault(emptyList())
@@ -1023,22 +1067,26 @@ class ChatViewModel(
 
     private fun piToolActionsToSummary(
         tools: List<com.anvex.core.android.runtime.pi.PiTranscriptReducer.ToolCallUi>,
-    ): com.anvex.core.model.ArtifactSummary? =
-        if (tools.isEmpty()) null
+        deliverables: List<com.anvex.core.model.ActionRecord> = emptyList(),
+    ): com.anvex.core.model.ArtifactSummary? {
+        val actionRecords = tools.map { t ->
+            val isFileTool = t.toolName in setOf("read", "write", "edit", "ls")
+            com.anvex.core.model.ActionRecord(
+                actionId = t.id,
+                type = t.toolName,
+                filePath = t.target?.takeIf { isFileTool },
+                command = t.target?.takeIf { !isFileTool },
+                status = t.status.name,
+            )
+        }
+        val all = actionRecords + deliverables
+        return if (all.isEmpty()) null
         else com.anvex.core.model.ArtifactSummary(
             id = "pi-tools",
             title = "Agent actions",
-            actions = tools.map { t ->
-                val isFileTool = t.toolName in setOf("read", "write", "edit", "ls")
-                com.anvex.core.model.ActionRecord(
-                    actionId = t.id,
-                    type = t.toolName,
-                    filePath = t.target?.takeIf { isFileTool },
-                    command = t.target?.takeIf { !isFileTool },
-                    status = t.status.name,
-                )
-            },
+            actions = all,
         )
+    }
 
     private fun pricePiUsage(
         usage: com.anvex.core.model.Usage?,

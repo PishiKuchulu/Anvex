@@ -70,6 +70,9 @@ class PiChatBridge(
         systemPrompt: String? = null,
         appendSystemPrompt: String? = null,
         noTools: Boolean = false,
+        noBuiltinTools: Boolean = false,
+        anvexTools: PiEngine.AnvexToolsConfig? = null,
+        hostToolHandler: PiEngine.HostToolHandler? = null,
         onSnapshot: (Snapshot) -> Unit = {},
     ): TurnOutcome {
         return turnMutexes.computeIfAbsent(chatKey) { kotlinx.coroutines.sync.Mutex() }
@@ -89,6 +92,9 @@ class PiChatBridge(
                     systemPrompt = systemPrompt,
                     appendSystemPrompt = appendSystemPrompt,
                     noTools = noTools,
+                    noBuiltinTools = noBuiltinTools,
+                    anvexTools = anvexTools,
+                    hostToolHandler = hostToolHandler,
                     onSnapshot = onSnapshot,
                 )
             }
@@ -109,6 +115,9 @@ class PiChatBridge(
         systemPrompt: String? = null,
         appendSystemPrompt: String? = null,
         noTools: Boolean = false,
+        noBuiltinTools: Boolean = false,
+        anvexTools: PiEngine.AnvexToolsConfig? = null,
+        hostToolHandler: PiEngine.HostToolHandler? = null,
         onSnapshot: (Snapshot) -> Unit = {},
     ): TurnOutcome {
         val reducer = PiTranscriptReducer()
@@ -126,6 +135,8 @@ class PiChatBridge(
                 systemPrompt = systemPrompt,
                 appendSystemPrompt = appendSystemPrompt,
                 noTools = noTools,
+                noBuiltinTools = noBuiltinTools,
+                anvexTools = anvexTools,
                 extraExtensions = extraExtensions,
                 sessionId = "chat-$chatKey",
                 projectId = chatKey,
@@ -133,6 +144,7 @@ class PiChatBridge(
             prompt = prompt,
             approvalPrompt = approvalPrompt,
             images = images,
+            hostToolHandler = hostToolHandler,
             onEvent = { record ->
                 reducer.onEvent(record)
                 // Audit P-17: every token delta used to materialize the
