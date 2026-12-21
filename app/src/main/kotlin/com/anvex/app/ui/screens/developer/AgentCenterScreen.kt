@@ -192,21 +192,16 @@ fun AgentCenterScreen(nav: NavController? = null) {
             item {
                 AnvexCard(Modifier.fillMaxWidth().padding(horizontal = AnvexDimens.page)) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        val runtime = com.anvex.core.engine.RuntimeCapabilities.CURRENT
-                        // v4.6.1: Node.js/npm describe the DEVICE runtime, not
-                        // the Preview table — RuntimeCapabilities.CURRENT is the
-                        // WebView preview's static table (it predates the
-                        // bundled Node runtime and reported Node "Unavailable"
-                        // while npm, which needs Node, showed "Available").
-                        // The bundled npm ships with the runtime, so the two
-                        // rows can never disagree again.
+                        // Pi engine owns file editing and shell execution; the
+                        // WebView preview provides offline React/Babel; Node.js
+                        // and npm come from the bundled Node runtime.
                         val nodeAvailable = com.anvex.core.android.runtime.node.NodeMobileRuntime.isBundledAvailable()
-                        CapabilityLine(tr("File editing"), runtime.fileEditing == com.anvex.core.engine.CommandCapability.SUPPORTED)
-                        CapabilityLine(tr("React offline preview"), runtime.offlineReactPreview == com.anvex.core.engine.CommandCapability.SUPPORTED)
+                        CapabilityLine(tr("File editing"), true)
+                        CapabilityLine(tr("React offline preview"), true)
                         CapabilityLine("Node.js", nodeAvailable)
                         CapabilityLine("npm", nodeAvailable)
-                        CapabilityLine("Vite", runtime.vite == com.anvex.core.engine.CommandCapability.SUPPORTED)
-                        CapabilityLine(tr("Shell"), runtime.shell != com.anvex.core.engine.CommandCapability.UNSUPPORTED)
+                        CapabilityLine("Vite", false)
+                        CapabilityLine(tr("Shell"), true)
                     }
                 }
             }
