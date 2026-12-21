@@ -91,8 +91,7 @@ class OpenAiCompatibleClient(
         // a provider with no reasoning parameter still chats instead of
         // failing. A failure after tokens started streaming is never
         // retried (it would duplicate tokens).
-        val sendEffort = request.thinkingLevel != com.anvex.core.model.ThinkingLevel.NORMAL
-        var outcome = runAttempt(request, messages, effort, sendEffort = sendEffort, sendUsageOptions = true)
+        var outcome = runAttempt(request, messages, effort, sendEffort = true, sendUsageOptions = true)
         // M-16: the old code retried EVERY pre-token 400 without effort —
         // a bad model or an over-long context burned a second attempt and
         // replaced the real error. Retry only when the 400/422 plausibly rejects

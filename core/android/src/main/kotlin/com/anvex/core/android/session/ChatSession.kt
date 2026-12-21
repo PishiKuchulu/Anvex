@@ -720,8 +720,9 @@ class ChatSession(
                         // (length/max_tokens/…) means the file is INCOMPLETE:
                         // drop it and say so instead of writing half a file
                         // as if it were complete.
+                        val finishLower = roundFinishReason?.lowercase()
                         val truncated = failure != null ||
-                            (roundFinishReason != null && roundFinishReason.lowercase() !in setOf("stop", "end_turn"))
+                            (finishLower != null && finishLower !in setOf("stop", "end_turn"))
                         if (truncated) {
                             val open = streamParser.takeOpenActionData(roundId, roundText.toString())?.action
                             if (open != null) {
